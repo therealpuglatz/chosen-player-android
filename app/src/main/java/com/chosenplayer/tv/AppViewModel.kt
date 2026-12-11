@@ -8,6 +8,7 @@ import com.chosenplayer.tv.media.ImdbService
 import com.chosenplayer.tv.media.SubtitleService
 import com.chosenplayer.tv.model.*
 import com.chosenplayer.tv.player.ChosenExoPlayer
+import com.chosenplayer.tv.player.StreamRecorder
 import com.chosenplayer.tv.sources.*
 import com.chosenplayer.tv.storage.AppStorage
 import com.chosenplayer.tv.storage.SecretStore
@@ -28,6 +29,7 @@ enum class MainSection {
     VOD,
     SERIES,
     FAVORITES,
+    RECORDINGS,
     SERVERS,
     SETTINGS
 }
@@ -44,9 +46,10 @@ data class SportsGuideRow(
 
 data class AppUiState(
     val section: MainSection = MainSection.LIVE_TV,
-    val language: String = "he",
+    val language: String = "en",
     val statusBanner: String = "",
     val epgStatus: String = "EPG: ...",
+    val epgRevision: Int = 0,
     val servers: List<RuntimeServerState> = emptyList(),
     val activeServerId: String? = null,
     val selectedCategoryId: String = "*",
@@ -54,10 +57,15 @@ data class AppUiState(
     val selectedChannel: ChannelItem? = null,
     val favorites: Set<String> = emptySet(),
     val isFullscreen: Boolean = false,
+    val autoConnectingOnStartup: Boolean = false,
+    // Channel long-press context menu
+    val contextMenuChannel: ChannelItem? = null,
+    // Live Sports
     val sportsRows: List<SportsGuideRow> = emptyList(),
     val sportsLoading: Boolean = false,
     val sportsOnlyWithEpg: Boolean = true,
     val sportsQuery: String = "",
+    // VOD & Series
     val vodItems: List<VodItem> = emptyList(),
     val vodCategoryId: String = "*",
     val vodSearchQuery: String = "",
@@ -73,15 +81,20 @@ data class AppUiState(
     val episodes: List<EpisodeItem> = emptyList(),
     val selectedImdb: ImdbMeta? = null,
     val imdbLoading: Boolean = false,
+    // Subtitles
     val showSubtitlesDialog: Boolean = false,
     val subtitleResults: List<SubtitleItem> = emptyList(),
     val subtitlesLoading: Boolean = false,
     val subtitleMessage: String = "",
+    // Catchup
     val showCatchupDialog: Boolean = false,
+    val catchupLoading: Boolean = false,
     val catchupChannel: ChannelItem? = null,
     val catchupPrograms: List<EpgProgram> = emptyList(),
+    // Server Editor Dialog
     val editingServer: ServerProfile? = null,
     val showServerDialog: Boolean = false,
+    // Updates
     val updateInfo: UpdateReleaseInfo? = null,
     val updateChecking: Boolean = false,
     val updateDownloadPct: Int? = null,
@@ -94,26 +107,43 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val imdbService = ImdbService(storage)
     val subtitleService = SubtitleService(app.filesDir)
     val player = ChosenExoPlayer(app)
+    val recorder = StreamRecorder(app, viewModelScope)
 
     private val providers = HashMap<String, SourceProvider>()
     private val _ui = MutableStateFlow(AppUiState())
     val ui: StateFlow<AppUiState> = _ui
 
     private var imdbJob: Job? = null
+    private var focusEpgJob: Job? = null
     private var activeLiveList: List<ChannelItem> = emptyList()
 
     init {
-        val settings = storage.loadSettings()
+        var settings = storage.loadSettings()
+        // Default to English ("en") unless user explicitly picked another language
+        if (!settings.languageChosenByUser && settings.language != "en") {
+            settings = settings.copy(language = "en")
+            storage.saveSettings(settings)
+        }
         val savedServers = storage.loadServers()
         val favs = storage.loadFavorites()
+        val startupServerId = settings.lastServerId.takeIf { id -> savedServers.any { it.id == id } }
+            ?: savedServers.firstOrNull()?.id
+
         _ui.value = _ui.value.copy(
             language = settings.language,
             favorites = favs,
             servers = savedServers.map { RuntimeServerState(profile = it, statusText = "Offline") },
-            activeServerId = savedServers.firstOrNull()?.id,
-            section = if (savedServers.isEmpty()) MainSection.SERVERS else MainSection.LIVE_TV
+            activeServerId = startupServerId,
+            section = if (savedServers.isEmpty()) MainSection.SERVERS else MainSection.LIVE_TV,
+            autoConnectingOnStartup = startupServerId != null
         )
 
+        // Auto-reconnect to last server & auto-play last watched channel on app launch!
+        if (startupServerId != null) {
+            connectServer(startupServerId, autoOpenLastChannel = true)
+        }
+
+        // Poll player progress every second
         viewModelScope.launch {
             while (true) {
                 delay(1000)
@@ -121,6 +151,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
 
+        // Background EPG sync + silent APK update check
         viewModelScope.launch {
             delay(1500)
             if (settings.autoSyncEpg) syncEpg(false)
@@ -137,20 +168,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             MainSection.LIVE_SPORTS -> refreshSportsGuide()
             MainSection.VOD -> if (_ui.value.vodItems.isEmpty()) loadVod(categoryId = _ui.value.vodCategoryId)
             MainSection.SERIES -> if (_ui.value.seriesItems.isEmpty()) loadSeries(categoryId = _ui.value.seriesCategoryId)
+            MainSection.RECORDINGS -> recorder.refreshFiles()
             else -> {}
         }
     }
 
     fun setLanguage(lang: String) {
-        val norm = if (lang.equals("en", true)) "en" else "he"
+        val norm = if (lang.equals("he", true)) "he" else "en"
         val cur = storage.loadSettings()
-        storage.saveSettings(cur.copy(language = norm))
+        storage.saveSettings(cur.copy(language = norm, languageChosenByUser = true))
         _ui.value = _ui.value.copy(language = norm)
     }
 
     fun setFullscreen(fs: Boolean) {
         _ui.value = _ui.value.copy(isFullscreen = fs)
     }
+
+    // ==================== SERVERS ====================
 
     fun openAddServer() {
         _ui.value = _ui.value.copy(editingServer = null, showServerDialog = true)
@@ -198,11 +232,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
         _ui.value = _ui.value.copy(
             servers = updatedStates,
-            activeServerId = _ui.value.activeServerId ?: profile.id,
+            activeServerId = profile.id,
             showServerDialog = false,
             editingServer = null
         )
-        connectServer(profile.id)
+        connectServer(profile.id, autoOpenLastChannel = true)
     }
 
     fun deleteServer(serverId: String) {
@@ -231,16 +265,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun connectAllServers() {
+        var first = true
         _ui.value.servers.forEach { st ->
-            if (!st.connected && !st.busy) connectServer(st.profile.id)
+            if (!st.connected && !st.busy) {
+                connectServer(st.profile.id, autoOpenLastChannel = first)
+                first = false
+            }
         }
     }
 
-    fun connectServer(serverId: String) {
+    fun connectServer(serverId: String, autoOpenLastChannel: Boolean = true) {
         val st = _ui.value.servers.firstOrNull { it.profile.id == serverId } ?: return
         if (st.busy) return
         val p = st.profile
         updateServerState(serverId) { it.copy(busy = true, statusText = "Connecting...") }
+        _ui.value = _ui.value.copy(statusBanner = "Connecting to ${p.name}...")
 
         viewModelScope.launch {
             try {
@@ -251,6 +290,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 provider.connect { msg ->
                     updateServerState(serverId) { it.copy(statusText = msg) }
+                    _ui.value = _ui.value.copy(statusBanner = "${p.name}: $msg")
                 }
                 val liveCats = provider.getCategories("live")
                 val liveChs = provider.getLiveChannels("*")
@@ -270,15 +310,45 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         seriesCategories = seriesCats
                     )
                 }
+
+                // Persist last connected server
+                val curSettings = storage.loadSettings()
+                storage.saveSettings(curSettings.copy(lastServerId = serverId))
+
+                val savedCatId = curSettings.lastCategoryByServer[serverId]
+                    ?.takeIf { cid -> cid == "*" || liveCats.any { it.id == cid } }
+                    ?: "*"
+                val savedChId = curSettings.lastChannelByServer[serverId]
+                val lastCh = savedChId?.let { id -> liveChs.firstOrNull { it.id == id } }
+
                 _ui.value = _ui.value.copy(
                     activeServerId = serverId,
-                    selectedCategoryId = "*",
+                    selectedCategoryId = savedCatId,
+                    selectedChannel = lastCh ?: liveChs.firstOrNull(),
+                    autoConnectingOnStartup = false,
                     statusBanner = "${p.name}: ${liveChs.size} channels loaded"
                 )
+
+                if (autoOpenLastChannel && liveChs.isNotEmpty()) {
+                    _ui.value = _ui.value.copy(section = MainSection.LIVE_TV)
+                    if (lastCh != null) {
+                        // Immediately launch the last watched channel in fullscreen!
+                        playChannel(lastCh, goFullscreen = true)
+                    } else {
+                        // First time on this server: go directly into Live TV & preview first channel
+                        val firstCh = liveChs.first()
+                        selectChannel(firstCh)
+                        playChannel(firstCh, goFullscreen = false)
+                    }
+                }
             } catch (e: Exception) {
                 updateServerState(serverId) {
                     it.copy(connected = false, busy = false, statusText = "Error: ${e.message ?: "Failed"}")
                 }
+                _ui.value = _ui.value.copy(
+                    autoConnectingOnStartup = false,
+                    statusBanner = "${p.name}: ${e.message ?: "Connection failed"}"
+                )
             }
         }
     }
@@ -288,12 +358,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _ui.value = _ui.value.copy(servers = list)
     }
 
+    // ==================== LIVE TV, FOCUS EPG & GLOBAL SEARCH ====================
+
     fun selectActiveServer(serverId: String) {
-        _ui.value = _ui.value.copy(activeServerId = serverId, selectedCategoryId = "*")
+        val savedCat = storage.loadSettings().lastCategoryByServer[serverId] ?: "*"
+        _ui.value = _ui.value.copy(activeServerId = serverId, selectedCategoryId = savedCat)
     }
 
     fun selectCategory(catId: String) {
         _ui.value = _ui.value.copy(selectedCategoryId = catId)
+        val srvId = _ui.value.activeServerId ?: return
+        val cur = storage.loadSettings()
+        val cats = cur.lastCategoryByServer.toMutableMap()
+        cats[srvId] = catId
+        storage.saveSettings(cur.copy(lastCategoryByServer = cats))
     }
 
     fun setLiveSearch(q: String) {
@@ -343,29 +421,53 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _ui.value = _ui.value.copy(favorites = next)
     }
 
-    fun selectChannel(channel: ChannelItem) {
+    fun onChannelFocused(channel: ChannelItem) {
+        if (_ui.value.selectedChannel?.uniqueKey == channel.uniqueKey) return
         _ui.value = _ui.value.copy(selectedChannel = channel)
         val srv = _ui.value.servers.firstOrNull { it.profile.id == channel.serverId }
         val offset = srv?.profile?.epgOffsetMinutes ?: 0
         val res = epgEngine.resolve(offset, channel)
         if (res.matchType == "None") {
             val prov = providers[channel.serverId] ?: return
-            viewModelScope.launch {
+            focusEpgJob?.cancel()
+            focusEpgJob = viewModelScope.launch {
+                delay(280)
                 val shortProgs = runCatching { prov.fetchChannelShortEpg(channel) }.getOrDefault(emptyList())
                 if (shortProgs.isNotEmpty()) {
                     epgEngine.setProviderPrograms(channel.serverId, channel.id, shortProgs)
-                    _ui.value = _ui.value.copy(statusBanner = "${channel.name}: EPG updated")
+                    _ui.value = _ui.value.copy(epgRevision = _ui.value.epgRevision + 1)
                 }
             }
         }
     }
 
+    fun selectChannel(channel: ChannelItem) {
+        onChannelFocused(channel)
+    }
+
     fun playChannel(channel: ChannelItem, goFullscreen: Boolean = true) {
         val prov = providers[channel.serverId] ?: return
         _ui.value = _ui.value.copy(selectedChannel = channel, isFullscreen = goFullscreen)
+
+        // Remember last server, category, and channel for instant resume next time
+        val curSettings = storage.loadSettings()
+        val chMap = curSettings.lastChannelByServer.toMutableMap().apply { put(channel.serverId, channel.id) }
+        val catMap = curSettings.lastCategoryByServer.toMutableMap().apply {
+            if (channel.categoryId.isNotBlank()) put(channel.serverId, channel.categoryId)
+        }
+        storage.saveSettings(
+            curSettings.copy(
+                lastServerId = channel.serverId,
+                lastChannelByServer = chMap,
+                lastCategoryByServer = catMap
+            )
+        )
+
         val srv = _ui.value.servers.firstOrNull { it.profile.id == channel.serverId }
         val res = epgEngine.resolve(srv?.profile?.epgOffsetMinutes ?: 0, channel)
-        val nowProg = res.programs.firstOrNull { it.isLiveAt(System.currentTimeMillis() - res.effectiveOffset(srv?.profile?.epgOffsetMinutes ?: 0) * 60_000L) }
+        val nowProg = res.programs.firstOrNull {
+            it.isLiveAt(System.currentTimeMillis() - res.effectiveOffset(srv?.profile?.epgOffsetMinutes ?: 0) * 60_000L)
+        }
 
         viewModelScope.launch {
             try {
@@ -393,21 +495,47 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         playChannel(list[nextIdx], goFullscreen = _ui.value.isFullscreen)
     }
 
+    // ==================== CHANNEL CONTEXT MENU (LONG-PRESS OK) ====================
+
+    fun openChannelContextMenu(channel: ChannelItem) {
+        _ui.value = _ui.value.copy(selectedChannel = channel, contextMenuChannel = channel)
+    }
+
+    fun closeChannelContextMenu() {
+        _ui.value = _ui.value.copy(contextMenuChannel = null)
+    }
+
+    // ==================== CATCHUP ARCHIVE ====================
+
     fun openCatchupForChannel(channel: ChannelItem) {
         val srv = _ui.value.servers.firstOrNull { it.profile.id == channel.serverId }
         val offset = srv?.profile?.epgOffsetMinutes ?: 0
         val res = epgEngine.resolve(offset, channel)
         val now = System.currentTimeMillis()
-        val past = res.programs.filter { it.endUtcMs <= now }.sortedByDescending { it.startUtcMs }
+        val xmltvPast = res.programs.filter { it.endUtcMs <= now }.sortedByDescending { it.startUtcMs }
+
         _ui.value = _ui.value.copy(
+            contextMenuChannel = null,
             showCatchupDialog = true,
+            catchupLoading = true,
             catchupChannel = channel,
-            catchupPrograms = past
+            catchupPrograms = xmltvPast
         )
+
+        val prov = providers[channel.serverId]
+        if (prov != null) {
+            viewModelScope.launch {
+                val provPast = runCatching { prov.fetchCatchupPrograms(channel) }.getOrDefault(emptyList())
+                val merged = if (provPast.isNotEmpty()) provPast else xmltvPast
+                _ui.value = _ui.value.copy(catchupLoading = false, catchupPrograms = merged)
+            }
+        } else {
+            _ui.value = _ui.value.copy(catchupLoading = false)
+        }
     }
 
     fun closeCatchupDialog() {
-        _ui.value = _ui.value.copy(showCatchupDialog = false)
+        _ui.value = _ui.value.copy(showCatchupDialog = false, catchupLoading = false)
     }
 
     fun playCatchupProgram(channel: ChannelItem, program: EpgProgram) {
@@ -429,6 +557,51 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
     }
+
+    // ==================== LIVE STREAM RECORDING ====================
+
+    fun toggleRecordChannel(channel: ChannelItem) {
+        if (recorder.active.value.isRecording && recorder.active.value.channelKey == channel.uniqueKey) {
+            stopRecording()
+            return
+        }
+        startRecordingChannel(channel)
+    }
+
+    fun startRecordingChannel(channel: ChannelItem) {
+        val prov = providers[channel.serverId] ?: return
+        _ui.value = _ui.value.copy(contextMenuChannel = null, statusBanner = "Starting recording: ${channel.name}...")
+        viewModelScope.launch {
+            try {
+                val (url, headers) = prov.resolveLiveUrl(channel)
+                recorder.startRecording(channel.uniqueKey, channel.name, url, headers)
+                _ui.value = _ui.value.copy(statusBanner = "● Recording: ${channel.name}")
+            } catch (e: Exception) {
+                _ui.value = _ui.value.copy(statusBanner = "Record error: ${e.message}")
+            }
+        }
+    }
+
+    fun stopRecording() {
+        recorder.stopRecording()
+        _ui.value = _ui.value.copy(contextMenuChannel = null, statusBanner = "Recording saved")
+    }
+
+    fun playRecording(item: RecordingFileItem) {
+        val file = File(item.filePath)
+        if (!file.exists()) {
+            recorder.refreshFiles()
+            return
+        }
+        _ui.value = _ui.value.copy(isFullscreen = true)
+        player.playLocalFile(file, item.channelName, item.fileName)
+    }
+
+    fun deleteRecording(item: RecordingFileItem) {
+        recorder.deleteRecording(item.filePath)
+    }
+
+    // ==================== LIVE SPORTS GUIDE ====================
 
     fun setSportsQuery(q: String) {
         _ui.value = _ui.value.copy(sportsQuery = q)
@@ -468,6 +641,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // ==================== VOD & SERIES + IMDB ====================
+
     fun loadVod(categoryId: String = "*", searchQuery: String = "") {
         val srvId = _ui.value.activeServerId ?: _ui.value.servers.firstOrNull { it.connected }?.profile?.id ?: return
         val prov = providers[srvId] ?: return
@@ -492,13 +667,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun playVod(item: VodItem) {
         val prov = providers[item.serverId] ?: return
-        _ui.value = _ui.value.copy(selectedVod = item, isFullscreen = true)
+        _ui.value = _ui.value.copy(selectedVod = item, isFullscreen = true, statusBanner = "Loading ${item.name}...")
         viewModelScope.launch {
             try {
                 val (url, headers) = prov.resolveVodUrl(item)
                 player.playStream(url, headers, item.name, item.categoryName, isLive = false)
             } catch (e: Exception) {
-                _ui.value = _ui.value.copy(statusBanner = "VOD error: ${e.message}")
+                _ui.value = _ui.value.copy(isFullscreen = false, statusBanner = "VOD error: ${e.message}")
             }
         }
     }
@@ -563,10 +738,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     isLive = false
                 )
             } catch (e: Exception) {
-                _ui.value = _ui.value.copy(statusBanner = "Episode error: ${e.message}")
+                _ui.value = _ui.value.copy(isFullscreen = false, statusBanner = "Episode error: ${e.message}")
             }
         }
     }
+
+    // ==================== SUBTITLES ====================
 
     fun openSubtitlesSearch(season: Int? = null, episode: Int? = null) {
         val imdbId = _ui.value.selectedImdb?.imdbId ?: ""
@@ -609,10 +786,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // ==================== EPG & APK UPDATES ====================
+
     fun syncEpg(force: Boolean) {
         viewModelScope.launch {
             epgEngine.syncEnabledSources(force) { status ->
-                _ui.value = _ui.value.copy(epgStatus = status)
+                _ui.value = _ui.value.copy(epgStatus = status, epgRevision = _ui.value.epgRevision + 1)
             }
         }
     }
@@ -654,6 +833,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         super.onCleared()
+        recorder.stopRecording()
         player.release()
     }
 }

@@ -58,7 +58,7 @@ class XtreamProvider(
     private suspend fun getText(url: String): String = withContext(Dispatchers.IO) {
         val req = Request.Builder()
             .url(url)
-            .header("User-Agent", "ChosenPlayer/1.0 (AndroidTV)")
+            .header("User-Agent", "ChosenPlayer/1.1 (AndroidTV)")
             .build()
         SharedHttp.client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
@@ -172,15 +172,21 @@ class XtreamProvider(
             val o = arr.optJSONObject(i) ?: continue
             val id = o.optString("stream_id", "").trim()
             if (id.isEmpty()) continue
-            val name = o.optString("name", "").trim()
+            val name = SharedHttp.pickCleanTitle(
+                o.optString("name", ""),
+                o.optString("o_name", ""),
+                o.optString("title", ""),
+                fallback = "Movie #$id"
+            )
             val catId = o.optString("category_id", "")
-            val ext = o.optString("container_extension", "mp4").ifBlank { "mp4" }
+            val ext = o.optString("container_extension", "mp4").trim().trimStart('.').ifBlank { "mp4" }
             val streamUrl = "$baseUrl/movie/${URLEncoder.encode(username, "UTF-8")}/${URLEncoder.encode(password, "UTF-8")}/$id.$ext"
             list.add(
                 VodItem(
                     serverId = serverId,
                     id = id,
                     name = name,
+                    originalName = SharedHttp.pickCleanTitle(o.optString("o_name", ""), o.optString("title", ""), fallback = name),
                     categoryId = catId,
                     categoryName = vodCatMap[catId] ?: "",
                     posterUrl = o.optString("stream_icon", ""),
@@ -205,13 +211,19 @@ class XtreamProvider(
             val o = arr.optJSONObject(i) ?: continue
             val id = o.optString("series_id", "").trim()
             if (id.isEmpty()) continue
-            val name = o.optString("name", "").trim()
+            val name = SharedHttp.pickCleanTitle(
+                o.optString("name", ""),
+                o.optString("o_name", ""),
+                o.optString("title", ""),
+                fallback = "Series #$id"
+            )
             val catId = o.optString("category_id", "")
             list.add(
                 SeriesItem(
                     serverId = serverId,
                     id = id,
                     name = name,
+                    originalName = SharedHttp.pickCleanTitle(o.optString("o_name", ""), o.optString("title", ""), fallback = name),
                     categoryId = catId,
                     categoryName = seriesCatMap[catId] ?: "",
                     posterUrl = o.optString("cover", ""),
@@ -297,7 +309,7 @@ class XtreamProvider(
             if (epId.isEmpty()) continue
             val epNum = e.optInt("episode_num", i + 1)
             val title = e.optString("title", "Episode $epNum").trim()
-            val ext = e.optString("container_extension", "mp4").ifBlank { "mp4" }
+            val ext = e.optString("container_extension", "mp4").trim().trimStart('.').ifBlank { "mp4" }
             val url = "$baseUrl/series/${URLEncoder.encode(username, "UTF-8")}/${URLEncoder.encode(password, "UTF-8")}/$epId.$ext"
             list.add(
                 EpisodeItem(
@@ -324,9 +336,18 @@ class XtreamProvider(
     override suspend fun resolveEpisodeUrl(episode: EpisodeItem): Pair<String, Map<String, String>> =
         episode.streamUrl to emptyMap()
 
-    override suspend fun fetchChannelShortEpg(channel: ChannelItem): List<EpgProgram> {
+    override suspend fun fetchChannelShortEpg(channel: ChannelItem): List<EpgProgram> =
+        parseXtreamEpgAction("get_short_epg", "&stream_id=${channel.id}&limit=14")
+
+    override suspend fun fetchCatchupPrograms(channel: ChannelItem): List<EpgProgram> {
+        val all = parseXtreamEpgAction("get_simple_data_table", "&stream_id=${channel.id}")
+        val now = System.currentTimeMillis()
+        return all.filter { it.endUtcMs <= now }.sortedByDescending { it.startUtcMs }
+    }
+
+    private suspend fun parseXtreamEpgAction(action: String, extra: String): List<EpgProgram> {
         return try {
-            val raw = getText(apiUrl("get_short_epg", "&stream_id=${channel.id}&limit=12"))
+            val raw = getText(apiUrl(action, extra))
             val root = JSONObject(raw)
             val arr = root.optJSONArray("epg_listings") ?: return emptyList()
             val out = ArrayList<EpgProgram>(arr.length())

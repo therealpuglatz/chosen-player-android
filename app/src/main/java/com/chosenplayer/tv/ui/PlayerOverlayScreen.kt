@@ -5,7 +5,9 @@ import android.view.KeyEvent
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -32,6 +34,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import com.chosenplayer.tv.i18n.Loc
+import com.chosenplayer.tv.player.ActiveRecordingState
 import com.chosenplayer.tv.player.ChosenExoPlayer
 import com.chosenplayer.tv.ui.components.TvActionButton
 import com.chosenplayer.tv.ui.theme.*
@@ -53,7 +56,7 @@ fun ExoPlayerSurface(
                 subtitleView?.setStyle(
                     CaptionStyleCompat(
                         AndroidColor.WHITE,
-                        AndroidColor.argb(170, 0, 0, 0),
+                        AndroidColor.argb(180, 0, 0, 0),
                         AndroidColor.TRANSPARENT,
                         CaptionStyleCompat.EDGE_TYPE_OUTLINE,
                         AndroidColor.BLACK,
@@ -73,34 +76,50 @@ fun ExoPlayerSurface(
 @Composable
 fun FullscreenPlayerScreen(
     chosenPlayer: ChosenExoPlayer,
+    recordingState: ActiveRecordingState,
+    hasCatchup: Boolean,
     lang: String,
     onExitFullscreen: () -> Unit,
     onZapChannel: (Int) -> Unit,
-    onOpenSubtitles: () -> Unit
+    onOpenSubtitles: () -> Unit,
+    onToggleRecord: () -> Unit,
+    onOpenCatchup: () -> Unit
 ) {
     val pState by chosenPlayer.state.collectAsState()
     var showOsd by remember { mutableStateOf(true) }
     var osdNonce by remember { mutableIntStateOf(0) }
     var showTracksDialog by remember { mutableStateOf(false) }
-    val rootFocus = remember { FocusRequester() }
 
+    val rootFocus = remember { FocusRequester() }
+    val osdDefaultFocus = remember { FocusRequester() }
+
+    // Auto-hide OSD after 6 seconds of inactivity
     LaunchedEffect(osdNonce, showOsd, showTracksDialog) {
         if (showOsd && !showTracksDialog) {
-            delay(5500)
+            delay(6500)
             showOsd = false
         }
     }
 
-    LaunchedEffect(Unit) {
-        runCatching { rootFocus.requestFocus() }
+    // Properly transfer TV remote focus between OSD buttons (when visible) and video root (when hidden)
+    LaunchedEffect(showOsd, showTracksDialog) {
+        if (!showTracksDialog) {
+            delay(60)
+            if (showOsd) {
+                runCatching { osdDefaultFocus.requestFocus() }
+            } else {
+                runCatching { rootFocus.requestFocus() }
+            }
+        }
     }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
+            // Outer root is ONLY focusable while OSD is hidden so it never traps Left/Right away from OSD buttons!
             .focusRequester(rootFocus)
-            .focusable()
+            .focusable(enabled = !showOsd && !showTracksDialog)
             .onPreviewKeyEvent { ev ->
                 if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                 when (ev.nativeKeyEvent.keyCode) {
@@ -119,40 +138,40 @@ fun FullscreenPlayerScreen(
                     KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_CHANNEL_UP -> {
                         if (!showOsd && pState.isLive) {
                             onZapChannel(-1)
-                            showOsd = true; osdNonce++
                             true
                         } else {
-                            showOsd = true; osdNonce++
+                            osdNonce++
                             false
                         }
                     }
                     KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_CHANNEL_DOWN -> {
                         if (!showOsd && pState.isLive) {
                             onZapChannel(1)
-                            showOsd = true; osdNonce++
                             true
                         } else {
-                            showOsd = true; osdNonce++
+                            osdNonce++
                             false
                         }
                     }
                     KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                        if (!showOsd && !pState.isLive) {
-                            chosenPlayer.seekBy(15_000L)
+                        if (!showOsd) {
+                            if (!pState.isLive) chosenPlayer.seekBy(15_000L)
                             showOsd = true; osdNonce++
                             true
                         } else {
-                            showOsd = true; osdNonce++
+                            // Let Compose TV move focus right across OSD buttons!
+                            osdNonce++
                             false
                         }
                     }
                     KeyEvent.KEYCODE_DPAD_LEFT -> {
-                        if (!showOsd && !pState.isLive) {
-                            chosenPlayer.seekBy(-15_000L)
+                        if (!showOsd) {
+                            if (!pState.isLive) chosenPlayer.seekBy(-15_000L)
                             showOsd = true; osdNonce++
                             true
                         } else {
-                            showOsd = true; osdNonce++
+                            // Let Compose TV move focus left across OSD buttons!
+                            osdNonce++
                             false
                         }
                     }
@@ -183,6 +202,23 @@ fun FullscreenPlayerScreen(
             modifier = Modifier.fillMaxSize()
         )
 
+        // Persistent REC badge in top corner while recording
+        if (recordingState.isRecording) {
+            val mb = String.format(java.util.Locale.US, "%.1f MB", recordingState.bytesWritten / (1024.0 * 1024.0))
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(20.dp)
+                    .background(DangerRed.copy(alpha = 0.9f), RoundedCornerShape(999.dp))
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("● REC", color = Color.White, fontWeight = FontWeight.Black, fontSize = 13.sp)
+                Text("${recordingState.channelName} ($mb)", color = Color.White, fontSize = 12.sp)
+            }
+        }
+
         if (pState.isBuffering) {
             CircularProgressIndicator(
                 color = RoyalGold,
@@ -196,7 +232,7 @@ fun FullscreenPlayerScreen(
             Box(
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .background(NavyPanel.copy(alpha = 0.92f), RoundedCornerShape(14.dp))
+                    .background(NavyPanel.copy(alpha = 0.94f), RoundedCornerShape(14.dp))
                     .padding(horizontal = 24.dp, vertical = 16.dp)
             ) {
                 Text(
@@ -208,6 +244,7 @@ fun FullscreenPlayerScreen(
             }
         }
 
+        // TV On-Screen Display (OSD) Controls
         if (showOsd) {
             Column(
                 modifier = Modifier
@@ -215,7 +252,7 @@ fun FullscreenPlayerScreen(
                     .fillMaxWidth()
                     .background(
                         Brush.verticalGradient(
-                            listOf(Color.Transparent, NavyDeep.copy(alpha = 0.92f), NavyDeep)
+                            listOf(Color.Transparent, NavyDeep.copy(alpha = 0.94f), NavyDeep)
                         )
                     )
                     .padding(horizontal = 28.dp, vertical = 20.dp),
@@ -252,7 +289,7 @@ fun FullscreenPlayerScreen(
                             fontWeight = FontWeight.Black,
                             fontSize = 13.sp,
                             modifier = Modifier
-                                .background(DangerRed.copy(alpha = 0.2f), RoundedCornerShape(999.dp))
+                                .background(DangerRed.copy(alpha = 0.22f), RoundedCornerShape(999.dp))
                                 .padding(horizontal = 12.dp, vertical = 4.dp)
                         )
                     }
@@ -280,7 +317,9 @@ fun FullscreenPlayerScreen(
                 }
 
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -291,8 +330,9 @@ fun FullscreenPlayerScreen(
                         onClick = onExitFullscreen
                     )
                     TvActionButton(
-                        text = if (pState.isPlaying) "⏸" else "▶",
+                        text = if (pState.isPlaying) "⏸ Pause" else "▶ Play",
                         accentColor = TurqAccent,
+                        modifier = Modifier.focusRequester(osdDefaultFocus),
                         onClick = { chosenPlayer.togglePlayPause(); osdNonce++ }
                     )
                     if (pState.isLive) {
@@ -306,6 +346,18 @@ fun FullscreenPlayerScreen(
                             accentColor = NavySurface,
                             onClick = { onZapChannel(1); osdNonce++ }
                         )
+                        TvActionButton(
+                            text = if (recordingState.isRecording) "⏹ ${Loc.t("Stop Recording", lang)}" else "⏺ ${Loc.t("Record Now", lang)}",
+                            accentColor = if (recordingState.isRecording) DangerRed else Color(0xFF991B1B),
+                            onClick = { onToggleRecord(); osdNonce++ }
+                        )
+                        if (hasCatchup) {
+                            TvActionButton(
+                                text = "↺ ${Loc.t("Catchup Archive", lang)}",
+                                accentColor = NavySurface,
+                                onClick = { onOpenCatchup(); osdNonce++ }
+                            )
+                        }
                     } else {
                         TvActionButton(
                             text = "-30s",

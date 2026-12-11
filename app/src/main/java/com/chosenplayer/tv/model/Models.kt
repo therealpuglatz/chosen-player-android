@@ -120,13 +120,16 @@ data class EpgProgram(
     val title: String,
     val description: String = "",
     val category: String = "",
-    val sourceLabel: String = ""
+    val sourceLabel: String = "",
+    val providerProgramId: String = "",
+    val providerCmd: String = ""
 ) {
     fun isLiveAt(nowUtcMs: Long): Boolean = startUtcMs <= nowUtcMs && endUtcMs > nowUtcMs
     fun progressAt(nowUtcMs: Long): Float {
         val dur = (endUtcMs - startUtcMs).coerceAtLeast(1L)
         return ((nowUtcMs - startUtcMs).toFloat() / dur.toFloat()).coerceIn(0f, 1f)
     }
+    fun remainingMinutesAt(nowUtcMs: Long): Long = ((endUtcMs - nowUtcMs) / 60_000L).coerceAtLeast(0L)
 }
 
 @Serializable
@@ -180,11 +183,23 @@ data class SubtitleItem(
     val isZip: Boolean = false
 )
 
+data class RecordingFileItem(
+    val filePath: String,
+    val fileName: String,
+    val channelName: String,
+    val sizeBytes: Long,
+    val lastModifiedMs: Long
+)
+
 @Serializable
 data class AppSettings(
-    val language: String = "he",
+    val language: String = "en",
+    val languageChosenByUser: Boolean = false,
     val autoSyncEpg: Boolean = true,
-    val hideEpg: Boolean = false
+    val hideEpg: Boolean = false,
+    val lastServerId: String = "",
+    val lastChannelByServer: Map<String, String> = emptyMap(),
+    val lastCategoryByServer: Map<String, String> = emptyMap()
 )
 
 data class UpdateReleaseInfo(

@@ -11,10 +11,12 @@ import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import com.chosenplayer.tv.sources.SharedHttp
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -44,11 +46,17 @@ data class PlayerUiState(
 
 @OptIn(UnstableApi::class)
 class ChosenExoPlayer(private val context: Context) {
-    private val dataSourceFactory = OkHttpDataSource.Factory(SharedHttp.client)
-        .setUserAgent("ChosenPlayer/1.0 (AndroidTV)")
+    private val httpFactory = OkHttpDataSource.Factory(SharedHttp.client)
+        .setUserAgent("ChosenPlayer/1.1 (AndroidTV)")
+
+    // Wrap with DefaultDataSource.Factory so BOTH http(s):// AND local file:// recordings play cleanly!
+    private val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
+
+    private val extractorsFactory = DefaultExtractorsFactory()
+        .setConstantBitrateSeekingEnabled(true)
 
     val exoPlayer: ExoPlayer = ExoPlayer.Builder(context)
-        .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
+        .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory))
         .setLoadControl(
             DefaultLoadControl.Builder()
                 .setBufferDurationsMs(15_000, 45_000, 1_500, 3_000)
@@ -83,10 +91,12 @@ class ChosenExoPlayer(private val context: Context) {
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                val causeMsg = error.cause?.message?.take(120)
+                val detail = listOfNotNull(error.errorCodeName, causeMsg).joinToString(": ")
                 _state.value = _state.value.copy(
                     isBuffering = false,
                     isPlaying = false,
-                    errorMessage = error.errorCodeName + (error.message?.let { ": $it" } ?: "")
+                    errorMessage = detail
                 )
             }
         })
@@ -102,18 +112,33 @@ class ChosenExoPlayer(private val context: Context) {
         externalSubtitleLang: String = "he",
         startPositionMs: Long = 0L
     ) {
-        currentUrl = url
+        val cleanUrl = url.trim()
+        val lower = cleanUrl.lowercase()
+        if (!(lower.startsWith("http://") || lower.startsWith("https://") || lower.startsWith("rtsp://") || lower.startsWith("file://"))) {
+            _state.value = _state.value.copy(
+                title = title,
+                subtitle = subtitle,
+                isLive = isLive,
+                isBuffering = false,
+                isPlaying = false,
+                errorMessage = "Invalid stream URL returned by server"
+            )
+            return
+        }
+
+        currentUrl = cleanUrl
         currentHeaders = headers
         currentSubtitleFile = externalSubtitleFile
         currentSubtitleLang = externalSubtitleLang
 
-        val reqHeaders = HashMap<String, String>(headers)
+        val reqHeaders = HashMap<String, String>()
+        headers.forEach { (k, v) -> if (v.isNotBlank()) reqHeaders[k] = v }
         if (!reqHeaders.containsKey("User-Agent")) {
-            reqHeaders["User-Agent"] = "ChosenPlayer/1.0 (AndroidTV)"
+            reqHeaders["User-Agent"] = "ChosenPlayer/1.1 (AndroidTV)"
         }
-        dataSourceFactory.setDefaultRequestProperties(reqHeaders)
+        httpFactory.setDefaultRequestProperties(reqHeaders)
 
-        val itemBuilder = MediaItem.Builder().setUri(Uri.parse(url))
+        val itemBuilder = MediaItem.Builder().setUri(Uri.parse(cleanUrl))
         if (externalSubtitleFile != null && externalSubtitleFile.exists()) {
             val mime = if (externalSubtitleFile.name.endsWith(".vtt", true)) {
                 MimeTypes.TEXT_VTT
@@ -140,6 +165,16 @@ class ChosenExoPlayer(private val context: Context) {
         exoPlayer.setMediaItem(itemBuilder.build(), startPositionMs)
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
+    }
+
+    fun playLocalFile(file: File, title: String, subtitle: String) {
+        playStream(
+            url = Uri.fromFile(file).toString(),
+            headers = emptyMap(),
+            title = title,
+            subtitle = subtitle,
+            isLive = false
+        )
     }
 
     fun attachExternalSubtitle(file: File, language: String = "he") {
@@ -177,15 +212,6 @@ class ChosenExoPlayer(private val context: Context) {
 
     fun setResizeMode(mode: Int) {
         _state.value = _state.value.copy(resizeMode = mode)
-    }
-
-    fun cycleResizeMode() {
-        val next = when (_state.value.resizeMode) {
-            AspectRatioFrameLayout.RESIZE_MODE_FIT -> AspectRatioFrameLayout.RESIZE_MODE_FILL
-            AspectRatioFrameLayout.RESIZE_MODE_FILL -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-            else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
-        }
-        _state.value = _state.value.copy(resizeMode = next)
     }
 
     fun selectAudioTrack(option: MediaTrackOption) {

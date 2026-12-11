@@ -7,11 +7,31 @@ import java.util.concurrent.TimeUnit
 object SharedHttp {
     val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(18, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(35, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
+
+    fun isBadPlaceholderTitle(s: String): Boolean {
+        val t = s.trim()
+        if (t.isEmpty()) return true
+        val low = t.lowercase()
+        return low == "video_name_format" ||
+            low.contains("video_name_format") ||
+            low == "%s" ||
+            low == "{name}" ||
+            low == "null" ||
+            low == "undefined"
+    }
+
+    fun pickCleanTitle(vararg candidates: String, fallback: String): String {
+        for (c in candidates) {
+            val cleaned = c.trim()
+            if (!isBadPlaceholderTitle(cleaned)) return cleaned
+        }
+        return fallback
+    }
 }
 
 interface SourceProvider {
@@ -34,5 +54,6 @@ interface SourceProvider {
     suspend fun resolveEpisodeUrl(episode: EpisodeItem): Pair<String, Map<String, String>>
 
     suspend fun fetchChannelShortEpg(channel: ChannelItem): List<EpgProgram> = emptyList()
+    suspend fun fetchCatchupPrograms(channel: ChannelItem): List<EpgProgram> = emptyList()
     suspend fun resolveCatchupUrl(channel: ChannelItem, program: EpgProgram): Pair<String, Map<String, String>>? = null
 }

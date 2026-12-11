@@ -9,7 +9,10 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URI
 import java.net.URLEncoder
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 
@@ -27,6 +30,7 @@ class StalkerProvider(
     private var endpointUrl: String = normalizeEndpoint(rawUrl)
     private val mac: String = rawMac.trim().lowercase(Locale.ROOT)
     private var token: String = ""
+    private var handshakeRandom: String = ""
     private var cookieHeader: String = ""
 
     private val genreMap = LinkedHashMap<String, String>()
@@ -68,6 +72,11 @@ class StalkerProvider(
             }
             return list.toList()
         }
+
+        private fun hexHash(algo: String, input: String): String {
+            val bytes = MessageDigest.getInstance(algo).digest(input.toByteArray(Charsets.UTF_8))
+            return bytes.joinToString("") { "%02X".format(it) }
+        }
     }
 
     private fun buildHeaders(): Map<String, String> {
@@ -84,6 +93,13 @@ class StalkerProvider(
         map["X-User-Agent"] = "Model: MAG250; Link: WiFi"
         map["Cookie"] = cookies
         if (token.isNotEmpty()) map["Authorization"] = "Bearer $token"
+        return map
+    }
+
+    private fun buildStreamHeaders(): Map<String, String> {
+        val map = LinkedHashMap<String, String>()
+        map["User-Agent"] = MAG_UA
+        map["X-User-Agent"] = "Model: MAG250; Link: WiFi"
         return map
     }
 
@@ -129,6 +145,58 @@ class StalkerProvider(
         return out
     }
 
+    private suspend fun fetchProfileFull(): JSONObject? {
+        val macUpper = mac.uppercase(Locale.ROOT)
+        val sn = hexHash("MD5", macUpper).take(13)
+        val devId = hexHash("SHA-256", macUpper)
+        val sig = hexHash("SHA-256", sn + macUpper + devId)
+        val metricsJson = JSONObject().apply {
+            put("mac", macUpper)
+            put("sn", sn)
+            put("model", "MAG250")
+            put("type", "STB")
+            put("uid", "")
+            put("random", handshakeRandom)
+        }.toString()
+
+        val full = runCatching {
+            callJs(
+                "stb", "get_profile",
+                "hd" to "1",
+                "ver" to "ImageDescription: 0.2.18-r14-pub-250; ImageDate: Fri Jan 15 15:20:44 EET 2016; PORTAL version: 5.1.0; API Version: JS API version: 328; STB API version: 134; Player Engine version: 0x566",
+                "num_banks" to "2",
+                "sn" to sn,
+                "stb_type" to "MAG250",
+                "image_version" to "218",
+                "video_out" to "hdmi",
+                "device_id" to devId,
+                "device_id2" to devId,
+                "signature" to sig,
+                "auth_second_step" to "1",
+                "hw_version" to "1.7-BD-00",
+                "not_valid_token" to "0",
+                "metrics" to metricsJson,
+                "api_signature" to "263"
+            ) as? JSONObject
+        }.getOrNull()
+
+        return full ?: runCatching {
+            callJs("stb", "get_profile", "stb_type" to "MAG250", "hd" to "1") as? JSONObject
+        }.getOrNull()
+    }
+
+    private suspend fun refreshSession() {
+        runCatching {
+            val hello = callJs("stb", "handshake", "token" to "") as? JSONObject
+            val tok = hello?.optString("token", "")?.trim() ?: ""
+            if (tok.isNotEmpty()) {
+                token = tok
+                handshakeRandom = hello?.optString("random", "") ?: ""
+            }
+            fetchProfileFull()
+        }
+    }
+
     override suspend fun connect(onProgress: (String) -> Unit) {
         onProgress("Stalker handshake...")
         var connected = false
@@ -140,6 +208,7 @@ class StalkerProvider(
                 val tok = hello?.optString("token", "")?.trim() ?: ""
                 if (tok.isNotEmpty()) {
                     token = tok
+                    handshakeRandom = hello?.optString("random", "") ?: ""
                     connected = true
                     break
                 }
@@ -150,14 +219,9 @@ class StalkerProvider(
         if (!connected) throw IllegalStateException("Stalker handshake failed: $lastErr")
 
         onProgress("Loading MAG250 profile...")
-        val profile = callJs(
-            "stb", "get_profile",
-            "hd" to "1",
-            "stb_type" to "MAG250",
-            "num_banks" to "2",
-            "sn" to "0000000000000",
-            "auth_second_step" to "1"
-        ) as? JSONObject
+        val profile = fetchProfileFull()
+        // Initialize portal localization so Ministra doesn't return raw template keys like video_name_format
+        runCatching { callJs("stb", "get_localization") }
 
         val accInfo = runCatching { callJs("account_info", "get_main_info") as? JSONObject }.getOrNull()
         val exp = accInfo?.optString("phone", "")?.ifBlank { null }
@@ -261,25 +325,47 @@ class StalkerProvider(
     }
 
     override suspend fun getVodItems(categoryId: String, page: Int): Pair<List<VodItem>, Boolean> {
-        val js = callJs("vod", "get_ordered_list", "category" to categoryId.ifBlank { "*" }, "p" to page.toString(), "sortby" to "added")
-        val rows = extractArray(js)
-        val total = (js as? JSONObject)?.optInt("total_items", 0) ?: 0
-        val items = rows.mapNotNull { mapVod(it) }
-        return items to (items.isNotEmpty() && (total == 0 || page * 14 < total))
+        val cat = categoryId.ifBlank { "*" }
+        val collected = ArrayList<VodItem>()
+        val seen = HashSet<String>()
+        var hasMore = false
+        for (p in page..(page + 2)) {
+            val js = callJs("vod", "get_ordered_list", "category" to cat, "p" to p.toString(), "sortby" to "added")
+            val rows = extractArray(js)
+            if (rows.isEmpty()) { hasMore = false; break }
+            val total = (js as? JSONObject)?.optInt("total_items", 0) ?: 0
+            for (r in rows) {
+                mapVod(r)?.let { if (seen.add(it.id)) collected.add(it) }
+            }
+            hasMore = total == 0 || p * 14 < total
+            if (!hasMore) break
+        }
+        return collected to hasMore
     }
 
     override suspend fun getSeriesItems(categoryId: String, page: Int): Pair<List<SeriesItem>, Boolean> {
-        val js = callJs("series", "get_ordered_list", "category" to categoryId.ifBlank { "*" }, "p" to page.toString(), "sortby" to "added")
-        val rows = extractArray(js)
-        val total = (js as? JSONObject)?.optInt("total_items", 0) ?: 0
-        val items = rows.mapNotNull { mapSeries(it) }
-        return items to (items.isNotEmpty() && (total == 0 || page * 14 < total))
+        val cat = categoryId.ifBlank { "*" }
+        val collected = ArrayList<SeriesItem>()
+        val seen = HashSet<String>()
+        var hasMore = false
+        for (p in page..(page + 2)) {
+            val js = callJs("series", "get_ordered_list", "category" to cat, "p" to p.toString(), "sortby" to "added")
+            val rows = extractArray(js)
+            if (rows.isEmpty()) { hasMore = false; break }
+            val total = (js as? JSONObject)?.optInt("total_items", 0) ?: 0
+            for (r in rows) {
+                mapSeries(r)?.let { if (seen.add(it.id)) collected.add(it) }
+            }
+            hasMore = total == 0 || p * 14 < total
+            if (!hasMore) break
+        }
+        return collected to hasMore
     }
 
     override suspend fun searchVod(query: String): List<VodItem> {
         val out = ArrayList<VodItem>()
         val seen = HashSet<String>()
-        for (page in 1..3) {
+        for (page in 1..4) {
             val rows = extractArray(callJs("vod", "get_ordered_list", "category" to "*", "search" to query, "p" to page.toString(), "sortby" to "added"))
             if (rows.isEmpty()) break
             for (r in rows) mapVod(r)?.let { if (seen.add(it.id)) out.add(it) }
@@ -290,7 +376,7 @@ class StalkerProvider(
     override suspend fun searchSeries(query: String): List<SeriesItem> {
         val out = ArrayList<SeriesItem>()
         val seen = HashSet<String>()
-        for (page in 1..3) {
+        for (page in 1..4) {
             val rows = extractArray(callJs("series", "get_ordered_list", "category" to "*", "search" to query, "p" to page.toString(), "sortby" to "added"))
             if (rows.isEmpty()) break
             for (r in rows) mapSeries(r)?.let { if (seen.add(it.id)) out.add(it) }
@@ -299,10 +385,12 @@ class StalkerProvider(
     }
 
     override suspend fun getSeasons(series: SeriesItem): List<SeasonItem> {
-        val rows = extractArray(callJs("series", "get_ordered_list", "movie_id" to series.id, "p" to "1"))
+        val rows = extractArray(
+            callJs("series", "get_ordered_list", "movie_id" to series.id, "season_id" to "0", "episode_id" to "0", "p" to "1")
+        )
         return rows.mapIndexed { idx, r ->
             val id = r.optString("id", (idx + 1).toString())
-            val name = r.optString("name", "Season ${idx + 1}")
+            val name = SharedHttp.pickCleanTitle(r.optString("name", ""), r.optString("title", ""), fallback = "Season ${idx + 1}")
             val num = Regex("\\d+").find(name)?.value?.toIntOrNull() ?: (idx + 1)
             SeasonItem(id = id, seasonNumber = num, name = name, cmd = r.optString("cmd", ""))
         }
@@ -310,18 +398,19 @@ class StalkerProvider(
 
     override suspend fun getEpisodes(series: SeriesItem, season: SeasonItem): List<EpisodeItem> {
         val rows = extractArray(
-            callJs("series", "get_ordered_list", "movie_id" to series.id, "season_id" to season.id, "p" to "1")
+            callJs("series", "get_ordered_list", "movie_id" to series.id, "season_id" to season.id, "episode_id" to "0", "p" to "1")
         )
         return rows.mapIndexed { idx, r ->
             val id = r.optString("id", "${season.id}_${idx + 1}")
             val num = r.optInt("series_number", idx + 1)
+            val epTitle = SharedHttp.pickCleanTitle(r.optString("name", ""), r.optString("o_name", ""), r.optString("title", ""), fallback = "Episode $num")
             EpisodeItem(
                 serverId = serverId,
                 seriesId = series.id,
                 seasonNumber = season.seasonNumber,
                 episodeNumber = num,
                 id = id,
-                title = r.optString("name", "Episode $num"),
+                title = epTitle,
                 cmd = r.optString("cmd", season.cmd)
             )
         }
@@ -330,18 +419,32 @@ class StalkerProvider(
     private fun mapVod(r: JSONObject): VodItem? {
         val id = r.optString("id", "").trim()
         if (id.isEmpty()) return null
-        val catId = r.optString("category_id", "")
+        val catId = r.optString("category_id", r.optString("cat_id", ""))
+        val origName = SharedHttp.pickCleanTitle(
+            r.optString("o_name", ""),
+            r.optString("original_name", ""),
+            r.optString("title", ""),
+            fallback = ""
+        )
+        val displayName = SharedHttp.pickCleanTitle(
+            r.optString("name", ""),
+            r.optString("o_name", ""),
+            r.optString("original_name", ""),
+            r.optString("title", ""),
+            r.optString("alias", ""),
+            fallback = "Movie #$id"
+        )
         return VodItem(
             serverId = serverId,
             id = id,
-            name = r.optString("name", "").trim(),
-            originalName = r.optString("o_name", "").trim(),
+            name = displayName,
+            originalName = origName.ifBlank { displayName },
             categoryId = catId,
-            categoryName = vodCatMap[catId] ?: "",
-            posterUrl = resolveAbsoluteUrl(r.optString("screenshot_uri", "")),
+            categoryName = vodCatMap[catId] ?: r.optString("category_name", ""),
+            posterUrl = resolveAbsoluteUrl(r.optString("screenshot_uri", r.optString("poster", r.optString("logo", "")))),
             year = r.optString("year", ""),
-            rating = r.optString("rating_imdb", ""),
-            description = r.optString("description", ""),
+            rating = r.optString("rating_imdb", r.optString("rating_kinopoisk", "")),
+            description = r.optString("description", r.optString("descr", r.optString("plot", ""))),
             cmd = r.optString("cmd", "")
         )
     }
@@ -349,35 +452,57 @@ class StalkerProvider(
     private fun mapSeries(r: JSONObject): SeriesItem? {
         val id = r.optString("id", "").trim()
         if (id.isEmpty()) return null
-        val catId = r.optString("category_id", "")
+        val catId = r.optString("category_id", r.optString("cat_id", ""))
+        val origName = SharedHttp.pickCleanTitle(
+            r.optString("o_name", ""),
+            r.optString("original_name", ""),
+            r.optString("title", ""),
+            fallback = ""
+        )
+        val displayName = SharedHttp.pickCleanTitle(
+            r.optString("name", ""),
+            r.optString("o_name", ""),
+            r.optString("original_name", ""),
+            r.optString("title", ""),
+            r.optString("alias", ""),
+            fallback = "Series #$id"
+        )
         return SeriesItem(
             serverId = serverId,
             id = id,
-            name = r.optString("name", "").trim(),
-            originalName = r.optString("o_name", "").trim(),
+            name = displayName,
+            originalName = origName.ifBlank { displayName },
             categoryId = catId,
-            categoryName = seriesCatMap[catId] ?: "",
-            posterUrl = resolveAbsoluteUrl(r.optString("screenshot_uri", "")),
+            categoryName = seriesCatMap[catId] ?: r.optString("category_name", ""),
+            posterUrl = resolveAbsoluteUrl(r.optString("screenshot_uri", r.optString("poster", r.optString("logo", "")))),
             year = r.optString("year", ""),
-            rating = r.optString("rating_imdb", ""),
-            description = r.optString("description", ""),
+            rating = r.optString("rating_imdb", r.optString("rating_kinopoisk", "")),
+            description = r.optString("description", r.optString("descr", r.optString("plot", ""))),
             cmd = r.optString("cmd", "")
         )
     }
 
-    private suspend fun createLink(type: String, cmd: String, seriesNum: String = ""): String {
-        val params = ArrayList<Pair<String, String>>()
-        params.add("cmd" to cmd)
-        if (seriesNum.isNotEmpty()) params.add("series" to seriesNum)
-        val js = callJs(type, "create_link", *params.toTypedArray()) as? JSONObject
-        val raw = js?.optString("cmd", "")?.trim() ?: cmd
-        return cleanCmdToUrl(raw)
+    private suspend fun tryCreateLink(type: String, cmd: String, seriesNum: String = ""): String {
+        if (cmd.isBlank()) return ""
+        val js = callJs(
+            type, "create_link",
+            "cmd" to cmd,
+            "series" to seriesNum,
+            "forced_storage" to "undefined",
+            "disable_ad" to "0",
+            "download" to "0"
+        ) as? JSONObject
+        val raw = js?.optString("cmd", "")?.trim() ?: ""
+        return extractHttpUrl(raw)
     }
 
-    private fun cleanCmdToUrl(raw: String): String {
-        val s = raw.trim()
-        val idx = s.indexOf("http://").takeIf { it >= 0 } ?: s.indexOf("https://")
-        return if (idx >= 0) s.substring(idx).trim() else s
+    private fun extractHttpUrl(raw: String): String {
+        val s = raw.replace("\\/", "/").trim()
+        val idx = s.indexOf("http://").takeIf { it >= 0 }
+            ?: s.indexOf("https://").takeIf { it >= 0 }
+            ?: s.indexOf("rtsp://")
+        if (idx < 0) return ""
+        return s.substring(idx).trim().substringBefore(' ').trim()
     }
 
     private fun resolveAbsoluteUrl(raw: String): String {
@@ -392,40 +517,163 @@ class StalkerProvider(
     }
 
     override suspend fun resolveLiveUrl(channel: ChannelItem): Pair<String, Map<String, String>> {
-        val url = runCatching { createLink("itv", channel.cmd) }.getOrElse { cleanCmdToUrl(channel.cmd) }
-        return url to buildHeaders()
+        var url = runCatching { tryCreateLink("itv", channel.cmd) }.getOrDefault("")
+        if (url.isEmpty()) {
+            refreshSession()
+            url = runCatching { tryCreateLink("itv", channel.cmd) }.getOrDefault("")
+        }
+        if (url.isEmpty()) url = extractHttpUrl(channel.cmd)
+        if (url.isEmpty()) throw IllegalStateException("Portal did not return a playable stream URL for ${channel.name}")
+        return url to buildStreamHeaders()
     }
 
     override suspend fun resolveVodUrl(item: VodItem): Pair<String, Map<String, String>> {
-        val url = runCatching { createLink("vod", item.cmd) }.getOrElse { cleanCmdToUrl(item.cmd) }
-        return url to buildHeaders()
+        suspend fun resolveAttempt(): String {
+            val candidates = LinkedHashSet<String>()
+            if (item.cmd.isNotBlank()) candidates.add(item.cmd.trim())
+            if (item.id.isNotBlank()) candidates.add("/media/file_${item.id}.mpg")
+
+            // Try direct create_link with item cmd / file_<id>.mpg
+            for (c in candidates) {
+                val u = runCatching { tryCreateLink("vod", c, "") }.getOrDefault("")
+                if (u.isNotEmpty()) return u
+            }
+
+            // Ministra v5+ portals often require fetching the movie's file list via movie_id first
+            val fileRows = runCatching {
+                extractArray(callJs("vod", "get_ordered_list", "movie_id" to item.id, "season_id" to "0", "episode_id" to "0", "p" to "1"))
+            }.getOrDefault(emptyList())
+
+            for (row in fileRows) {
+                val fCmd = row.optString("cmd", "").trim()
+                val fId = row.optString("id", "").trim()
+                if (fCmd.isNotEmpty()) {
+                    val u = runCatching { tryCreateLink("vod", fCmd, "") }.getOrDefault("")
+                    if (u.isNotEmpty()) return u
+                    val direct = extractHttpUrl(fCmd)
+                    if (direct.isNotEmpty()) return direct
+                }
+                if (fId.isNotEmpty()) {
+                    val u = runCatching { tryCreateLink("vod", "/media/file_$fId.mpg", "") }.getOrDefault("")
+                    if (u.isNotEmpty()) return u
+                }
+            }
+
+            return extractHttpUrl(item.cmd)
+        }
+
+        var url = resolveAttempt()
+        if (url.isEmpty()) {
+            refreshSession()
+            url = resolveAttempt()
+        }
+        if (url.isEmpty()) {
+            throw IllegalStateException("Portal did not return a playable VOD URL for ${item.name}")
+        }
+        return url to buildStreamHeaders()
     }
 
     override suspend fun resolveEpisodeUrl(episode: EpisodeItem): Pair<String, Map<String, String>> {
-        val url = runCatching {
-            createLink("vod", episode.cmd, episode.episodeNumber.toString())
-        }.getOrElse { cleanCmdToUrl(episode.cmd) }
-        return url to buildHeaders()
+        val baseCmd = episode.cmd.ifBlank { "/media/file_${episode.id}.mpg" }
+        var url = runCatching { tryCreateLink("vod", baseCmd, episode.episodeNumber.toString()) }.getOrDefault("")
+        if (url.isEmpty()) {
+            refreshSession()
+            url = runCatching { tryCreateLink("vod", baseCmd, episode.episodeNumber.toString()) }.getOrDefault("")
+        }
+        if (url.isEmpty()) url = extractHttpUrl(baseCmd)
+        if (url.isEmpty()) throw IllegalStateException("Portal did not return a playable episode URL")
+        return url to buildStreamHeaders()
     }
 
     override suspend fun fetchChannelShortEpg(channel: ChannelItem): List<EpgProgram> {
         return try {
-            val rows = extractArray(callJs("itv", "get_short_epg", "ch_id" to channel.id, "size" to "10"))
-            val out = ArrayList<EpgProgram>(rows.size)
-            val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }
-            for (r in rows) {
-                val startMs = r.optLong("start_timestamp", 0L).takeIf { it > 0L }?.times(1000L)
-                    ?: runCatching { fmt.parse(r.optString("time", ""))?.time }.getOrNull() ?: continue
-                val stopMs = r.optLong("stop_timestamp", 0L).takeIf { it > 0L }?.times(1000L)
-                    ?: runCatching { fmt.parse(r.optString("time_to", ""))?.time }.getOrNull() ?: continue
-                val title = r.optString("name", "").trim()
-                if (title.isNotEmpty() && stopMs > startMs) {
-                    out.add(EpgProgram(startMs, stopMs, title, r.optString("descr", ""), "", "Provider"))
-                }
-            }
-            out.sortedBy { it.startUtcMs }
+            val rows = extractArray(callJs("itv", "get_short_epg", "ch_id" to channel.id, "size" to "12"))
+            parseStalkerEpgRows(rows)
         } catch (_: Exception) {
             emptyList()
         }
+    }
+
+    override suspend fun fetchCatchupPrograms(channel: ChannelItem): List<EpgProgram> {
+        val out = ArrayList<EpgProgram>()
+        val seen = HashSet<String>()
+        val dateFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        val cal = Calendar.getInstance()
+        val daysBack = ((channel.archiveHours / 24).coerceIn(1, 5))
+        for (d in 0..daysBack) {
+            val target = Calendar.getInstance().apply {
+                timeInMillis = cal.timeInMillis
+                add(Calendar.DAY_OF_YEAR, -d)
+            }
+            val dateStr = dateFmt.format(target.time)
+            for (page in 1..8) {
+                val rows = runCatching {
+                    extractArray(callJs("epg", "get_simple_data_table", "ch_id" to channel.id, "date" to dateStr, "p" to page.toString()))
+                }.getOrDefault(emptyList())
+                if (rows.isEmpty()) break
+                val parsed = parseStalkerEpgRows(rows)
+                var added = 0
+                for (p in parsed) {
+                    val key = "${p.startUtcMs}|${p.providerProgramId.ifBlank { p.title }}"
+                    if (seen.add(key)) { out.add(p); added++ }
+                }
+                if (added == 0 || rows.size < 10) break
+            }
+        }
+        val now = System.currentTimeMillis()
+        return out.filter { it.endUtcMs <= now }.sortedByDescending { it.startUtcMs }
+    }
+
+    override suspend fun resolveCatchupUrl(channel: ChannelItem, program: EpgProgram): Pair<String, Map<String, String>>? {
+        val cmdCandidates = ArrayList<String>()
+        if (program.providerCmd.isNotBlank()) cmdCandidates.add(program.providerCmd.trim())
+        if (program.providerProgramId.isNotBlank()) cmdCandidates.add("auto /media/${program.providerProgramId.trim()}.mpg")
+
+        for (c in cmdCandidates) {
+            for (reqType in listOf("tv_archive", "itv")) {
+                val u = runCatching { tryCreateLink(reqType, c, "") }.getOrDefault("")
+                if (u.isNotEmpty()) return u to buildStreamHeaders()
+            }
+        }
+
+        // Fallback: rewrite Xtream-backed live URL into timeshift URL
+        val liveUrl = runCatching { resolveLiveUrl(channel).first }.getOrDefault("")
+        val m = Regex("^(https?://[^/]+)(?:/live)?/([^/]+)/([^/]+)/(\\d+)(?:\\.([a-z0-9]+))?", RegexOption.IGNORE_CASE).find(liveUrl)
+        if (m != null) {
+            val durMin = ((program.endUtcMs - program.startUtcMs) / 60_000L).coerceAtLeast(5L)
+            val fmt = SimpleDateFormat("yyyy-MM-dd:HH-mm", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }
+            val startStr = fmt.format(Date(program.startUtcMs))
+            val ext = m.groupValues[5].ifBlank { "ts" }
+            val url = "${m.groupValues[1]}/timeshift/${m.groupValues[2]}/${m.groupValues[3]}/$durMin/$startStr/${m.groupValues[4]}.$ext"
+            return url to buildStreamHeaders()
+        }
+        return null
+    }
+
+    private fun parseStalkerEpgRows(rows: List<JSONObject>): List<EpgProgram> {
+        val out = ArrayList<EpgProgram>(rows.size)
+        val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }
+        for (r in rows) {
+            val startMs = r.optLong("start_timestamp", 0L).takeIf { it > 0L }?.times(1000L)
+                ?: runCatching { fmt.parse(r.optString("time", ""))?.time }.getOrNull() ?: continue
+            val stopMs = r.optLong("stop_timestamp", 0L).takeIf { it > 0L }?.times(1000L)
+                ?: runCatching { fmt.parse(r.optString("time_to", ""))?.time }.getOrNull() ?: continue
+            val title = r.optString("name", r.optString("title", "")).trim()
+            if (title.isNotEmpty() && stopMs > startMs) {
+                out.add(
+                    EpgProgram(
+                        startUtcMs = startMs,
+                        endUtcMs = stopMs,
+                        title = title,
+                        description = r.optString("descr", r.optString("description", "")),
+                        category = "",
+                        sourceLabel = "Provider",
+                        providerProgramId = r.optString("id", ""),
+                        providerCmd = r.optString("cmd", "")
+                    )
+                )
+            }
+        }
+        return out.sortedBy { it.startUtcMs }
     }
 }

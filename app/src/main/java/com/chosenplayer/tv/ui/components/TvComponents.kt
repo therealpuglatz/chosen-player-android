@@ -1,5 +1,6 @@
 package com.chosenplayer.tv.ui.components
 
+import android.view.KeyEvent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -8,8 +9,12 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -27,37 +32,55 @@ import com.chosenplayer.tv.ui.theme.*
 fun TvFocusCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    onLongClick: (() -> Unit)? = null,
+    onFocused: (() -> Unit)? = null,
     selected: Boolean = false,
     containerColor: Color = NavySurface,
-    focusedContainerColor: Color = Color(0xFF23344D),
+    focusedContainerColor: Color = Color(0xFF2B436B),
     cornerRadius: Dp = 12.dp,
     focusedScale: Float = 1.03f,
     content: @Composable BoxScope.() -> Unit
 ) {
     val shape = RoundedCornerShape(cornerRadius)
+    var cardMod = modifier
+    if (onFocused != null) {
+        cardMod = cardMod.onFocusChanged { if (it.isFocused) onFocused() }
+    }
+    if (onLongClick != null) {
+        cardMod = cardMod.onKeyEvent { ev ->
+            if (ev.type == KeyEventType.KeyDown && ev.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_MENU) {
+                onLongClick()
+                true
+            } else {
+                false
+            }
+        }
+    }
+
     TvSurface(
         onClick = onClick,
-        modifier = modifier,
+        onLongClick = onLongClick,
+        modifier = cardMod,
         shape = ClickableSurfaceDefaults.shape(shape = shape, focusedShape = shape),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = if (selected) Color(0xFF173D47) else containerColor,
+            containerColor = if (selected) Color(0xFF1D4E59) else containerColor,
             contentColor = TextPrimary,
             focusedContainerColor = focusedContainerColor,
             focusedContentColor = Color.White,
-            pressedContainerColor = Color(0xFF2A405E),
+            pressedContainerColor = Color(0xFF34507D),
             pressedContentColor = Color.White
         ),
         border = ClickableSurfaceDefaults.border(
             border = if (selected) {
-                Border(border = BorderStroke(1.5.dp, TurqBright), shape = shape)
+                Border(border = BorderStroke(1.8.dp, TurqBright), shape = shape)
             } else {
-                Border(border = BorderStroke(1.dp, NavyBorder.copy(alpha = 0.65f)), shape = shape)
+                Border(border = BorderStroke(1.dp, NavyBorder.copy(alpha = 0.8f)), shape = shape)
             },
-            focusedBorder = Border(border = BorderStroke(2.5.dp, RoyalGold), shape = shape)
+            focusedBorder = Border(border = BorderStroke(2.8.dp, RoyalGold), shape = shape)
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = focusedScale),
         glow = ClickableSurfaceDefaults.glow(
-            focusedGlow = Glow(elevationColor = RoyalGold.copy(alpha = 0.42f), elevation = 10.dp)
+            focusedGlow = Glow(elevationColor = RoyalGold.copy(alpha = 0.48f), elevation = 12.dp)
         ),
         content = content
     )
@@ -84,17 +107,17 @@ fun TvActionButton(
             containerColor = accentColor,
             contentColor = contentColor,
             focusedContainerColor = RoyalGold,
-            focusedContentColor = NavyMain,
-            disabledContainerColor = NavySurface.copy(alpha = 0.5f),
+            focusedContentColor = NavyDeep,
+            disabledContainerColor = NavySurface.copy(alpha = 0.55f),
             disabledContentColor = TextMuted
         ),
         border = ClickableSurfaceDefaults.border(
-            border = Border(border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)), shape = shape),
-            focusedBorder = Border(border = BorderStroke(2.dp, Color.White), shape = shape)
+            border = Border(border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)), shape = shape),
+            focusedBorder = Border(border = BorderStroke(2.5.dp, Color.White), shape = shape)
         ),
-        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.05f),
+        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.06f),
         glow = ClickableSurfaceDefaults.glow(
-            focusedGlow = Glow(elevationColor = RoyalGold.copy(alpha = 0.5f), elevation = 8.dp)
+            focusedGlow = Glow(elevationColor = RoyalGold.copy(alpha = 0.55f), elevation = 10.dp)
         )
     ) {
         Row(
@@ -133,16 +156,23 @@ fun TvNavRailButton(
             .padding(vertical = 3.dp),
         shape = ClickableSurfaceDefaults.shape(shape = shape, focusedShape = shape),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = if (selected) TurqAccent.copy(alpha = 0.25f) else Color.Transparent,
-            contentColor = if (selected) RoyalGoldLight else TextMuted,
+            containerColor = if (selected) TurqAccent.copy(alpha = 0.42f) else NavyCardIdle,
+            contentColor = if (selected) Color.White else TextSecondary,
             focusedContainerColor = RoyalGold,
-            focusedContentColor = NavyMain
+            focusedContentColor = NavyDeep
         ),
         border = ClickableSurfaceDefaults.border(
-            border = if (selected) Border(border = BorderStroke(1.dp, TurqBright.copy(alpha = 0.6f)), shape = shape) else Border.None,
-            focusedBorder = Border(border = BorderStroke(2.dp, Color.White), shape = shape)
+            border = if (selected) {
+                Border(border = BorderStroke(1.8.dp, TurqBright), shape = shape)
+            } else {
+                Border(border = BorderStroke(1.dp, NavyBorder.copy(alpha = 0.75f)), shape = shape)
+            },
+            focusedBorder = Border(border = BorderStroke(2.5.dp, Color.White), shape = shape)
         ),
-        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.04f)
+        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.04f),
+        glow = ClickableSurfaceDefaults.glow(
+            focusedGlow = Glow(elevationColor = RoyalGold.copy(alpha = 0.5f), elevation = 10.dp)
+        )
     ) {
         Row(
             modifier = Modifier
@@ -155,7 +185,7 @@ fun TvNavRailButton(
             Text(
                 text = label,
                 fontSize = 14.sp,
-                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
@@ -165,7 +195,7 @@ fun TvNavRailButton(
                     text = badge,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.ExtraBold,
-                    color = RoyalGold
+                    color = RoyalGoldLight
                 )
             }
         }
