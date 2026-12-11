@@ -139,8 +139,8 @@ fun TvNavRailButton(
             focusedContentColor = NavyMain
         ),
         border = ClickableSurfaceDefaults.border(
-            border = if (selected) Border(BorderStroke(1.dp, TurqBright.copy(alpha = 0.6f)), shape) else Border.None,
-            focusedBorder = Border(BorderStroke(2.dp, Color.White), shape)
+            border = if (selected) Border(border = BorderStroke(1.dp, TurqBright.copy(alpha = 0.6f)), shape = shape) else Border.None,
+            focusedBorder = Border(border = BorderStroke(2.dp, Color.White), shape = shape)
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.04f)
     ) {
