@@ -1,0 +1,200 @@
+package com.chosenplayer.tv.model
+
+import kotlinx.serialization.Serializable
+import java.util.UUID
+
+@Serializable
+enum class SourceType {
+    STALKER,
+    XTREAM,
+    M3U
+}
+
+@Serializable
+data class ServerProfile(
+    val id: String = UUID.randomUUID().toString().replace("-", ""),
+    val name: String = "",
+    val type: SourceType = SourceType.XTREAM,
+    val url: String = "",
+    val username: String = "",
+    val protectedMac: String = "",
+    val protectedPassword: String = "",
+    val customEpgUrl: String = "",
+    val epgOffsetMinutes: Int = 0
+)
+
+data class RuntimeServerState(
+    val profile: ServerProfile,
+    val connected: Boolean = false,
+    val busy: Boolean = false,
+    val statusText: String = "",
+    val expiryText: String = "",
+    val liveCategories: List<CategoryInfo> = emptyList(),
+    val liveChannels: List<ChannelItem> = emptyList(),
+    val vodCategories: List<CategoryInfo> = emptyList(),
+    val seriesCategories: List<CategoryInfo> = emptyList()
+)
+
+data class CategoryInfo(
+    val id: String,
+    val name: String,
+    val mediaType: String = "live"
+)
+
+data class ChannelItem(
+    val serverId: String,
+    val id: String,
+    val name: String,
+    val categoryId: String,
+    val categoryName: String = "",
+    val logoUrl: String = "",
+    val streamUrl: String = "",
+    val cmd: String = "",
+    val tvgId: String = "",
+    val tvgName: String = "",
+    val countryHint: String = "",
+    val isSports: Boolean = false,
+    val hasArchive: Boolean = false,
+    val archiveHours: Int = 0,
+    val streamHeaders: Map<String, String> = emptyMap()
+) {
+    val uniqueKey: String get() = "$serverId|$id"
+}
+
+data class VodItem(
+    val serverId: String,
+    val id: String,
+    val name: String,
+    val originalName: String = "",
+    val categoryId: String = "",
+    val categoryName: String = "",
+    val posterUrl: String = "",
+    val year: String = "",
+    val rating: String = "",
+    val description: String = "",
+    val cmd: String = "",
+    val streamUrl: String = "",
+    val containerExtension: String = "mp4"
+) {
+    val uniqueKey: String get() = "$serverId|vod|$id"
+}
+
+data class SeriesItem(
+    val serverId: String,
+    val id: String,
+    val name: String,
+    val originalName: String = "",
+    val categoryId: String = "",
+    val categoryName: String = "",
+    val posterUrl: String = "",
+    val year: String = "",
+    val rating: String = "",
+    val description: String = "",
+    val cmd: String = ""
+) {
+    val uniqueKey: String get() = "$serverId|series|$id"
+}
+
+data class SeasonItem(
+    val id: String,
+    val seasonNumber: Int,
+    val name: String,
+    val cmd: String = ""
+)
+
+data class EpisodeItem(
+    val serverId: String,
+    val seriesId: String,
+    val seasonNumber: Int,
+    val episodeNumber: Int,
+    val id: String,
+    val title: String,
+    val streamUrl: String = "",
+    val cmd: String = "",
+    val containerExtension: String = "mp4"
+)
+
+data class EpgProgram(
+    val startUtcMs: Long,
+    val endUtcMs: Long,
+    val title: String,
+    val description: String = "",
+    val category: String = "",
+    val sourceLabel: String = ""
+) {
+    fun isLiveAt(nowUtcMs: Long): Boolean = startUtcMs <= nowUtcMs && endUtcMs > nowUtcMs
+    fun progressAt(nowUtcMs: Long): Float {
+        val dur = (endUtcMs - startUtcMs).coerceAtLeast(1L)
+        return ((nowUtcMs - startUtcMs).toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+    }
+}
+
+@Serializable
+data class EpgSourceConfig(
+    val Name: String = "",
+    val Url: String = "",
+    val CountryCode: String = "ALL",
+    val IsSportsFocused: Boolean = false,
+    val Enabled: Boolean = true,
+    val Priority: Int = 10
+)
+
+@Serializable
+data class EpgOverride(
+    val xmltvChannelId: String = "",
+    val offsetMinutes: Int = 0
+)
+
+data class EpgResolution(
+    val programs: List<EpgProgram> = emptyList(),
+    val sourceLabel: String = "",
+    val matchType: String = "None",
+    val matchedXmltvId: String = "",
+    val matchedXmltvName: String = "",
+    val extraOffsetMinutes: Int = 0
+) {
+    fun effectiveOffset(serverOffsetMinutes: Int): Int = serverOffsetMinutes + extraOffsetMinutes
+    companion object {
+        val EMPTY = EpgResolution()
+    }
+}
+
+@Serializable
+data class ImdbMeta(
+    val imdbId: String = "",
+    val title: String = "",
+    val year: String = "",
+    val rating: String = "",
+    val genres: String = "",
+    val cast: String = "",
+    val plot: String = "",
+    val posterUrl: String = ""
+)
+
+data class SubtitleItem(
+    val id: String,
+    val title: String,
+    val language: String,
+    val source: String,
+    val downloadUrl: String,
+    val isZip: Boolean = false
+)
+
+@Serializable
+data class AppSettings(
+    val language: String = "he",
+    val autoSyncEpg: Boolean = true,
+    val hideEpg: Boolean = false
+)
+
+data class UpdateReleaseInfo(
+    val tagName: String,
+    val version: String,
+    val title: String,
+    val releaseNotes: String,
+    val htmlUrl: String,
+    val apkName: String,
+    val apkDownloadUrl: String,
+    val apkSizeBytes: Long,
+    val hasUpdate: Boolean
+)
