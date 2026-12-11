@@ -1,16 +1,19 @@
 package com.chosenplayer.tv.ui
 
+import android.view.KeyEvent
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -21,15 +24,25 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
@@ -46,99 +59,153 @@ import com.chosenplayer.tv.ui.components.TvFocusCard
 import com.chosenplayer.tv.ui.components.TvNavRailButton
 import com.chosenplayer.tv.ui.theme.*
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 
 @Composable
 fun ChosenPlayerAppRoot(vm: AppViewModel) {
     val state by vm.ui.collectAsState()
+    val pState by vm.player.state.collectAsState()
     val recState by vm.recorder.active.collectAsState()
     val recFiles by vm.recorder.files.collectAsState()
     val lang = state.language
+    val density = LocalDensity.current
 
-    // Hoist scroll states at root so returning from Fullscreen preserves exact category & channel position!
     val liveCatListState = rememberLazyListState()
     val liveChannelListState = rememberLazyListState()
+    var previewBounds by remember { mutableStateOf<Rect?>(null) }
 
-    if (state.isFullscreen) {
-        val selCh = state.selectedChannel
-        FullscreenPlayerScreen(
-            chosenPlayer = vm.player,
-            recordingState = recState,
-            hasCatchup = selCh?.hasArchive == true,
-            lang = lang,
-            onExitFullscreen = { vm.setFullscreen(false) },
-            onZapChannel = { vm.zapChannel(it) },
-            onOpenSubtitles = { vm.openSubtitlesSearch() },
-            onToggleRecord = {
-                if (recState.isRecording) vm.stopRecording()
-                else if (selCh != null) vm.startRecordingChannel(selCh)
-            },
-            onOpenCatchup = {
-                if (selCh != null) {
-                    vm.setFullscreen(false)
-                    vm.openCatchupForChannel(selCh)
-                }
-            }
-        )
-    } else {
-        val screenWidthDp = LocalConfiguration.current.screenWidthDp
-        val isCompactPhone = screenWidthDp < 720
+    Box(modifier = Modifier.fillMaxSize().background(if (state.isFullscreen) Color.Black else NavyMain)) {
+        // Layer 1: Main TV Workspace (only mounted when NOT fullscreen so it never steals D-Pad focus)
+        if (!state.isFullscreen) {
+            val screenWidthDp = LocalConfiguration.current.screenWidthDp
+            val isCompactPhone = screenWidthDp < 720
 
-        Row(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(NavyMain)
-        ) {
-            NavigationSidebar(
-                state = state,
-                recordingsCount = recFiles.size,
-                isRecording = recState.isRecording,
-                compact = isCompactPhone,
-                onSelectSection = { vm.setSection(it) }
-            )
-
-            Column(
+            Row(
                 modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight()
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                    .fillMaxSize()
+                    .background(NavyMain)
             ) {
-                TopHeaderStrip(
+                NavigationSidebar(
                     state = state,
-                    recState = recState,
-                    onStopRecording = { vm.stopRecording() },
-                    onToggleLanguage = {
-                        vm.setLanguage(if (state.language == "he") "en" else "he")
-                    }
+                    recordingsCount = recFiles.size,
+                    isRecording = recState.isRecording,
+                    compact = isCompactPhone,
+                    onSelectSection = { vm.setSection(it) }
                 )
 
-                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                    when (state.section) {
-                        MainSection.LIVE_TV -> LiveTvWorkspace(
-                            vm = vm,
-                            state = state,
-                            recState = recState,
-                            isCompact = isCompactPhone,
-                            catListState = liveCatListState,
-                            channelListState = liveChannelListState
-                        )
-                        MainSection.LIVE_SPORTS -> LiveSportsWorkspace(vm = vm, state = state)
-                        MainSection.VOD -> VodWorkspace(vm = vm, state = state)
-                        MainSection.SERIES -> SeriesWorkspace(vm = vm, state = state)
-                        MainSection.FAVORITES -> FavoritesWorkspace(vm = vm, state = state)
-                        MainSection.RECORDINGS -> RecordingsWorkspace(vm = vm, recState = recState, files = recFiles, lang = lang)
-                        MainSection.SERVERS -> ServersWorkspace(vm = vm, state = state)
-                        MainSection.SETTINGS -> SettingsWorkspace(vm = vm, state = state)
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    TopHeaderStrip(
+                        state = state,
+                        recState = recState,
+                        onStopRecording = { vm.stopRecording() },
+                        onToggleLanguage = {
+                            vm.setLanguage(if (state.language == "he") "en" else "he")
+                        }
+                    )
+
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        when (state.section) {
+                            MainSection.LIVE_TV -> LiveTvWorkspace(
+                                vm = vm,
+                                state = state,
+                                recState = recState,
+                                isCompact = isCompactPhone,
+                                catListState = liveCatListState,
+                                channelListState = liveChannelListState,
+                                onPreviewBoundsChanged = { previewBounds = it }
+                            )
+                            MainSection.LIVE_SPORTS -> LiveSportsWorkspace(vm = vm, state = state)
+                            MainSection.VOD -> VodWorkspace(vm = vm, state = state)
+                            MainSection.SERIES -> SeriesWorkspace(vm = vm, state = state)
+                            MainSection.FAVORITES -> FavoritesWorkspace(vm = vm, state = state)
+                            MainSection.RECORDINGS -> RecordingsWorkspace(vm = vm, recState = recState, files = recFiles, lang = lang)
+                            MainSection.SERVERS -> ServersWorkspace(vm = vm, state = state)
+                            MainSection.SETTINGS -> SettingsWorkspace(vm = vm, state = state)
+                        }
                     }
                 }
             }
         }
+
+        // Layer 2: ONE SINGLE PERSISTENT ExoPlayerSurface (TextureView) — NEVER destroyed on Fullscreen toggle!
+        // Resizes smoothly in 0ms between Mini-Preview and Fullscreen with ZERO freeze or rebuffering!
+        val showMiniPreview = !state.isFullscreen &&
+            state.section == MainSection.LIVE_TV &&
+            previewBounds != null &&
+            (previewBounds?.width ?: 0f) > 20f &&
+            (previewBounds?.height ?: 0f) > 20f
+
+        val videoModifier = when {
+            state.isFullscreen -> Modifier.fillMaxSize()
+            showMiniPreview -> {
+                val r = previewBounds!!
+                with(density) {
+                    Modifier
+                        .absoluteOffset { IntOffset(r.left.roundToInt(), r.top.roundToInt()) }
+                        .size(r.width.toDp(), r.height.toDp())
+                        .clip(RoundedCornerShape(10.dp))
+                }
+            }
+            else -> Modifier.size(1.dp).alpha(0f)
+        }
+
+        ExoPlayerSurface(
+            chosenPlayer = vm.player,
+            resizeMode = pState.resizeMode,
+            modifier = videoModifier
+        )
+
+        // Buffering spinner overlay on the mini-preview frame
+        if (showMiniPreview && pState.isBuffering) {
+            val r = previewBounds!!
+            Box(
+                modifier = with(density) {
+                    Modifier
+                        .absoluteOffset { IntOffset(r.left.roundToInt(), r.top.roundToInt()) }
+                        .size(r.width.toDp(), r.height.toDp())
+                },
+                contentAlignment = Alignment.Center
+            ) {
+                CircularProgressIndicator(color = RoyalGold, modifier = Modifier.size(28.dp))
+            }
+        }
+
+        // Layer 3: Fullscreen OSD Controls drawn directly over the persistent video surface
+        if (state.isFullscreen) {
+            val selCh = state.selectedChannel
+            FullscreenControlsOverlay(
+                chosenPlayer = vm.player,
+                recordingState = recState,
+                hasCatchup = selCh?.hasArchive == true,
+                lang = lang,
+                onExitFullscreen = { vm.setFullscreen(false) },
+                onZapChannel = { vm.zapChannel(it) },
+                onOpenSubtitles = { vm.openSubtitlesSearch() },
+                onToggleRecord = {
+                    if (recState.isRecording) vm.stopRecording()
+                    else if (selCh != null) vm.startRecordingChannel(selCh)
+                },
+                onOpenCatchup = {
+                    if (selCh != null) {
+                        vm.setFullscreen(false)
+                        vm.openCatchupForChannel(selCh)
+                    }
+                }
+            )
+        }
     }
 
-    // Dedicated IMDb VOD Movie Details Modal (opens on movie click before playback!)
+    // VOD IMDb Movie Details Modal
     val vodDetails = state.vodDetailsItem
     if (vodDetails != null) {
         VodDetailsDialog(
@@ -149,6 +216,26 @@ fun ChosenPlayerAppRoot(vm: AppViewModel) {
             onPlay = { vm.playVod(vodDetails) },
             onSubtitles = { vm.openSubtitlesSearch() },
             onDismiss = { vm.closeVodDetails() }
+        )
+    }
+
+    // Series Details, Seasons & Episodes Modal (Fix #4)
+    val seriesDetails = state.seriesDetailsItem
+    if (seriesDetails != null) {
+        SeriesDetailsDialog(
+            series = seriesDetails,
+            imdb = if (state.selectedSeries?.uniqueKey == seriesDetails.uniqueKey) state.selectedImdb else null,
+            loadingImdb = state.imdbLoading,
+            seasonsLoading = state.seasonsLoading,
+            episodesLoading = state.episodesLoading,
+            seasons = state.seasons,
+            selectedSeason = state.selectedSeason,
+            episodes = state.episodes,
+            lang = lang,
+            onSelectSeason = { vm.selectSeason(it) },
+            onPlayEpisode = { ep -> vm.playEpisode(seriesDetails, ep) },
+            onSearchEpisodeSubtitles = { ep -> vm.openSubtitlesSearch(ep.seasonNumber, ep.episodeNumber) },
+            onDismiss = { vm.closeSeriesDetails() }
         )
     }
 
@@ -399,11 +486,13 @@ private fun LiveTvWorkspace(
     recState: ActiveRecordingState,
     isCompact: Boolean,
     catListState: LazyListState,
-    channelListState: LazyListState
+    channelListState: LazyListState,
+    onPreviewBoundsChanged: (Rect?) -> Unit
 ) {
     val lang = state.language
     val connectedServers = state.servers.filter { it.connected }
     if (connectedServers.isEmpty()) {
+        LaunchedEffect(Unit) { onPreviewBoundsChanged(null) }
         if (state.autoConnectingOnStartup || state.servers.any { it.busy }) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Column(
@@ -433,10 +522,8 @@ private fun LiveTvWorkspace(
     val channels = remember(state.activeServerId, state.selectedCategoryId, state.liveSearchQuery, activeServer.liveChannels) {
         vm.getDisplayedLiveChannels()
     }
-    val pState by vm.player.state.collectAsState()
     val timeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
 
-    // FocusRequester for the active channel so pressing Back from Fullscreen returns straight to the channel list!
     val selectedChannelFocus = remember { FocusRequester() }
 
     LaunchedEffect(state.fullscreenExitNonce) {
@@ -450,6 +537,13 @@ private fun LiveTvWorkspace(
         }
     }
 
+    // When switching country/category (Fix #5), scroll channel list straight back to top
+    LaunchedEffect(state.categorySwitchNonce) {
+        if (state.categorySwitchNonce > 0) {
+            channelListState.scrollToItem(0)
+        }
+    }
+
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         // Server Switcher + Global Live Channel Search Bar
         Row(
@@ -459,7 +553,7 @@ private fun LiveTvWorkspace(
         ) {
             if (connectedServers.size > 1) {
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    items(connectedServers, key = { it.profile.id }) { srv ->
+                    itemsIndexed(connectedServers, key = { idx, s -> "${idx}_${s.profile.id}" }) { _, srv ->
                         TvActionButton(
                             text = srv.profile.name,
                             accentColor = if (srv.profile.id == activeServer.profile.id) TurqAccent else NavySurface,
@@ -495,7 +589,7 @@ private fun LiveTvWorkspace(
             }
         }
 
-        // Main 3-Pane TV Layout: Categories | Channels | Compact Preview + Spacious Crisp Bottom-Right EPG
+        // Main 3-Pane TV Layout: Categories | Channels | Mini-Preview Slot + Scrollable Bottom-Right EPG
         Row(
             modifier = Modifier.weight(1f).fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -511,10 +605,10 @@ private fun LiveTvWorkspace(
                         .padding(8.dp),
                     verticalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
-                    item {
+                    item(key = "cat_all") {
                         TvFocusCard(
                             onClick = { vm.selectCategory("*") },
-                            selected = state.selectedCategoryId == "*",
+                            selected = state.selectedCategoryId == "*" && state.liveSearchQuery.isBlank(),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
@@ -527,10 +621,10 @@ private fun LiveTvWorkspace(
                             )
                         }
                     }
-                    items(activeServer.liveCategories, key = { it.id }) { cat ->
+                    itemsIndexed(activeServer.liveCategories, key = { idx, c -> "${idx}_${c.id}" }) { _, cat ->
                         TvFocusCard(
                             onClick = { vm.selectCategory(cat.id) },
-                            selected = state.selectedCategoryId == cat.id,
+                            selected = state.selectedCategoryId == cat.id && state.liveSearchQuery.isBlank(),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
@@ -545,7 +639,7 @@ private fun LiveTvWorkspace(
                 }
             }
 
-            // Center Channels List (1st click = Preview, 2nd click = Fullscreen, Long-Press = Catchup/Record menu)
+            // Center Channels List
             Column(
                 modifier = Modifier
                     .weight(1.0f)
@@ -586,7 +680,7 @@ private fun LiveTvWorkspace(
                         modifier = Modifier.weight(1f),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        items(channels, key = { it.uniqueKey }) { ch ->
+                        itemsIndexed(channels, key = { idx, ch -> "${idx}_${ch.uniqueKey}" }) { _, ch ->
                             val isSelected = state.selectedChannel?.uniqueKey == ch.uniqueKey
                             val isPreviewing = state.previewingChannelKey == ch.uniqueKey
                             val isFav = ch.uniqueKey in state.favorites
@@ -685,7 +779,7 @@ private fun LiveTvWorkspace(
                 }
             }
 
-            // Right Pane: Compact Video Preview + SPACIOUS, HIGH-CONTRAST Bottom-Right EPG Box (Fix #1)
+            // Right Pane: Mini-Preview Slot + D-Pad Focusable & Scrollable Bottom-Right EPG Box (Fix #1 & #3)
             if (!isCompact) {
                 val sel = state.selectedChannel ?: channels.firstOrNull()
                 val selEpg = remember(sel?.uniqueKey, state.epgRevision) {
@@ -693,7 +787,16 @@ private fun LiveTvWorkspace(
                 }
                 val checkMs = System.currentTimeMillis() - (selEpg?.effectiveOffset(activeServer.profile.epgOffsetMinutes) ?: 0) * 60_000L
                 val curProg = selEpg?.programs?.firstOrNull { it.isLiveAt(checkMs) }
-                val upcomingProgs = selEpg?.programs?.filter { it.startUtcMs > checkMs }?.take(2) ?: emptyList()
+                val upcomingProgs = selEpg?.programs?.filter { it.startUtcMs > checkMs }?.take(3) ?: emptyList()
+
+                val epgScrollState = rememberScrollState()
+                val epgScope = rememberCoroutineScope()
+                var epgFocused by remember { mutableStateOf(false) }
+
+                // Reset EPG scroll position to top whenever highlighted channel changes
+                LaunchedEffect(sel?.uniqueKey) {
+                    epgScrollState.scrollTo(0)
+                }
 
                 Column(
                     modifier = Modifier
@@ -704,7 +807,7 @@ private fun LiveTvWorkspace(
                         .padding(10.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    // Compact Top Preview Box (140dp leaves ~240dp below for crystal-clear EPG details!)
+                    // Placeholder slot for the ONE persistent ExoPlayerSurface at root (reports exact screen coords)
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -712,22 +815,12 @@ private fun LiveTvWorkspace(
                             .clip(RoundedCornerShape(10.dp))
                             .background(Color.Black)
                             .border(1.5.dp, RoyalGold.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
-                    ) {
-                        ExoPlayerSurface(
-                            chosenPlayer = vm.player,
-                            resizeMode = pState.resizeMode,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                        if (pState.isBuffering) {
-                            CircularProgressIndicator(
-                                color = RoyalGold,
-                                modifier = Modifier.align(Alignment.Center).size(28.dp)
-                            )
-                        }
-                    }
+                            .onGloballyPositioned { coords ->
+                                onPreviewBoundsChanged(coords.boundsInRoot())
+                            }
+                    )
 
                     if (sel != null) {
-                        // Compact single row: Channel Name + Quick Action buttons
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -747,7 +840,10 @@ private fun LiveTvWorkspace(
                                 icon = Icons.Default.Fullscreen,
                                 accentColor = RoyalGold,
                                 contentColor = NavyDeep,
-                                onClick = { vm.playChannel(sel, goFullscreen = true) }
+                                onClick = {
+                                    if (state.previewingChannelKey == sel.uniqueKey) vm.setFullscreen(true)
+                                    else vm.playChannel(sel, goFullscreen = true)
+                                }
                             )
                             TvActionButton(
                                 text = "↺",
@@ -767,15 +863,40 @@ private fun LiveTvWorkspace(
                             )
                         }
 
-                        // SPACIOUS, CRISP, HIGH-CONTRAST BOTTOM-RIGHT EPG DETAILS PANEL
+                        // Fix #1: D-Pad Focusable & Scrollable Bottom-Right EPG Box!
                         Column(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxWidth()
-                                .background(Color(0xFF223342), RoundedCornerShape(12.dp))
-                                .border(1.5.dp, RoyalGold.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (epgFocused) Color(0xFF283E50) else Color(0xFF223342))
+                                .border(
+                                    width = if (epgFocused) 2.8.dp else 1.5.dp,
+                                    color = if (epgFocused) RoyalGold else RoyalGold.copy(alpha = 0.45f),
+                                    shape = RoundedCornerShape(12.dp)
+                                )
+                                .onFocusChanged { epgFocused = it.isFocused }
+                                .focusable()
+                                .onPreviewKeyEvent { ev ->
+                                    if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                                    when (ev.nativeKeyEvent.keyCode) {
+                                        KeyEvent.KEYCODE_DPAD_DOWN -> {
+                                            if (epgScrollState.value < epgScrollState.maxValue) {
+                                                epgScope.launch { epgScrollState.animateScrollBy(140f) }
+                                                true
+                                            } else false
+                                        }
+                                        KeyEvent.KEYCODE_DPAD_UP -> {
+                                            if (epgScrollState.value > 0) {
+                                                epgScope.launch { epgScrollState.animateScrollBy(-140f) }
+                                                true
+                                            } else false
+                                        }
+                                        else -> false
+                                    }
+                                }
                                 .padding(horizontal = 14.dp, vertical = 12.dp)
-                                .verticalScroll(rememberScrollState()),
+                                .verticalScroll(epgScrollState),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             if (curProg != null) {
@@ -790,15 +911,19 @@ private fun LiveTvWorkspace(
                                         fontSize = 13.sp,
                                         fontWeight = FontWeight.ExtraBold
                                     )
+                                    val rightTag = if (epgScrollState.maxValue > 0) {
+                                        if (epgFocused) Loc.t("Scroll ▲▼", lang) else "${curProg.remainingMinutesAt(checkMs)} ${Loc.t("min left", lang)} · ▲▼"
+                                    } else {
+                                        "${curProg.remainingMinutesAt(checkMs)} ${Loc.t("min left", lang)}"
+                                    }
                                     Text(
-                                        text = "${curProg.remainingMinutesAt(checkMs)} ${Loc.t("min left", lang)}",
+                                        text = rightTag,
                                         color = RoyalGoldLight,
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.ExtraBold
                                     )
                                 }
 
-                                // Large crisp white Program Title
                                 Text(
                                     text = curProg.title,
                                     color = Color.White,
@@ -820,7 +945,7 @@ private fun LiveTvWorkspace(
                                         color = Color(0xFFF1F5F9),
                                         fontSize = 14.sp,
                                         fontWeight = FontWeight.Medium,
-                                        lineHeight = 20.sp
+                                        lineHeight = 21.sp
                                     )
                                 }
                             } else {
@@ -846,17 +971,14 @@ private fun LiveTvWorkspace(
                                             text = "${timeFmt.format(Date(nxt.startUtcMs))} – ${timeFmt.format(Date(nxt.endUtcMs))}  ·  ${nxt.title}",
                                             color = Color.White,
                                             fontSize = 14.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis
+                                            fontWeight = FontWeight.Bold
                                         )
                                         if (nxt.description.isNotBlank()) {
                                             Text(
                                                 text = nxt.description,
                                                 color = TextSecondary,
                                                 fontSize = 12.sp,
-                                                maxLines = 2,
-                                                overflow = TextOverflow.Ellipsis
+                                                lineHeight = 18.sp
                                             )
                                         }
                                     }
@@ -935,7 +1057,7 @@ private fun LiveSportsWorkspace(vm: AppViewModel, state: AppUiState) {
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                items(filtered, key = { it.channel.uniqueKey }) { row ->
+                itemsIndexed(filtered, key = { idx, r -> "${idx}_${r.channel.uniqueKey}" }) { _, row ->
                     TvFocusCard(
                         onClick = { vm.playChannel(row.channel, goFullscreen = true) },
                         onLongClick = { vm.openChannelContextMenu(row.channel) },
@@ -987,7 +1109,7 @@ private fun LiveSportsWorkspace(vm: AppViewModel, state: AppUiState) {
     }
 }
 
-// ==================== 3. VOD (MOVIES) — CLICK OPENS IMDB DETAILS MODAL BEFORE PLAY ====================
+// ==================== 3. VOD (MOVIES) ====================
 
 @Composable
 private fun VodWorkspace(vm: AppViewModel, state: AppUiState) {
@@ -1031,14 +1153,14 @@ private fun VodWorkspace(vm: AppViewModel, state: AppUiState) {
 
         if (activeServer.vodCategories.isNotEmpty()) {
             LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                item {
+                item(key = "vod_all") {
                     TvActionButton(
                         text = Loc.t("All Categories", lang),
                         accentColor = if (state.vodCategoryId == "*") TurqAccent else NavySurface,
                         onClick = { searchInput = ""; vm.loadVod("*", "") }
                     )
                 }
-                items(activeServer.vodCategories, key = { it.id }) { cat ->
+                itemsIndexed(activeServer.vodCategories, key = { idx, c -> "${idx}_${c.id}" }) { _, cat ->
                     TvActionButton(
                         text = cat.name,
                         accentColor = if (state.vodCategoryId == cat.id) TurqAccent else NavySurface,
@@ -1060,10 +1182,9 @@ private fun VodWorkspace(vm: AppViewModel, state: AppUiState) {
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
-                    items(state.vodItems, key = { it.uniqueKey }) { movie ->
+                    itemsIndexed(state.vodItems, key = { idx, m -> "${idx}_${m.uniqueKey}" }) { _, movie ->
                         val selected = state.selectedVod?.uniqueKey == movie.uniqueKey
                         TvFocusCard(
-                            // Always open the dedicated IMDb Movie Details screen on click (never play immediately!)
                             onClick = { vm.openVodDetails(movie) },
                             onFocused = { vm.selectVod(movie) },
                             selected = selected,
@@ -1101,7 +1222,7 @@ private fun VodWorkspace(vm: AppViewModel, state: AppUiState) {
     }
 }
 
-// ==================== 4. SERIES + SEASONS/EPISODES + IMDB WORKSPACE ====================
+// ==================== 4. SERIES WORKSPACE (CLICKS OPEN SERIES DETAILS & EPISODE PICKER MODAL!) ====================
 
 @Composable
 private fun SeriesWorkspace(vm: AppViewModel, state: AppUiState) {
@@ -1145,14 +1266,14 @@ private fun SeriesWorkspace(vm: AppViewModel, state: AppUiState) {
 
         if (activeServer.seriesCategories.isNotEmpty()) {
             LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                item {
+                item(key = "series_all") {
                     TvActionButton(
                         text = Loc.t("All Categories", lang),
                         accentColor = if (state.seriesCategoryId == "*") TurqAccent else NavySurface,
                         onClick = { searchInput = ""; vm.loadSeries("*", "") }
                     )
                 }
-                items(activeServer.seriesCategories, key = { it.id }) { cat ->
+                itemsIndexed(activeServer.seriesCategories, key = { idx, c -> "${idx}_${c.id}" }) { _, cat ->
                     TvActionButton(
                         text = cat.name,
                         accentColor = if (state.seriesCategoryId == cat.id) TurqAccent else NavySurface,
@@ -1162,151 +1283,48 @@ private fun SeriesWorkspace(vm: AppViewModel, state: AppUiState) {
             }
         }
 
-        Row(modifier = Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Box(modifier = Modifier.weight(1.25f).fillMaxHeight()) {
-                if (state.seriesLoading) {
-                    CircularProgressIndicator(color = RoyalGold, modifier = Modifier.align(Alignment.Center))
-                } else {
-                    LazyVerticalGrid(
-                        columns = GridCells.Adaptive(minSize = 148.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        items(state.seriesItems, key = { it.uniqueKey }) { series ->
-                            val selected = state.selectedSeries?.uniqueKey == series.uniqueKey
-                            TvFocusCard(
-                                onClick = { vm.selectSeries(series) },
-                                selected = selected,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Column {
-                                    AsyncImage(
-                                        model = series.posterUrl,
-                                        contentDescription = series.name,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(170.dp)
-                                            .background(NavyDeep)
-                                    )
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            if (state.seriesLoading) {
+                CircularProgressIndicator(color = RoyalGold, modifier = Modifier.align(Alignment.Center))
+            } else if (state.seriesItems.isEmpty()) {
+                Text(Loc.t("No channels found", lang), color = TextMuted, modifier = Modifier.align(Alignment.Center))
+            } else {
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(minSize = 156.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    itemsIndexed(state.seriesItems, key = { idx, s -> "${idx}_${s.uniqueKey}" }) { _, series ->
+                        val selected = state.selectedSeries?.uniqueKey == series.uniqueKey
+                        TvFocusCard(
+                            onClick = { vm.openSeriesDetails(series) },
+                            selected = selected,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column {
+                                AsyncImage(
+                                    model = series.posterUrl,
+                                    contentDescription = series.name,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(190.dp)
+                                        .background(NavyDeep)
+                                )
+                                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                     Text(
                                         text = series.name,
                                         color = Color.White,
-                                        fontSize = 12.sp,
+                                        fontSize = 13.sp,
                                         fontWeight = FontWeight.Bold,
                                         maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.padding(8.dp)
+                                        overflow = TextOverflow.Ellipsis
                                     )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            val selSeries = state.selectedSeries
-            if (selSeries != null) {
-                Column(
-                    modifier = Modifier
-                        .weight(1.1f)
-                        .fillMaxHeight()
-                        .background(NavyPanel, RoundedCornerShape(12.dp))
-                        .border(1.dp, NavyBorder.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        AsyncImage(
-                            model = state.selectedImdb?.posterUrl?.ifBlank { selSeries.posterUrl } ?: selSeries.posterUrl,
-                            contentDescription = null,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier
-                                .width(84.dp)
-                                .height(120.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(NavyDeep)
-                        )
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(
-                                text = state.selectedImdb?.title?.ifBlank { selSeries.name } ?: selSeries.name,
-                                color = Color.White,
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            val rating = state.selectedImdb?.rating?.ifBlank { selSeries.rating } ?: selSeries.rating
-                            val year = state.selectedImdb?.year?.ifBlank { selSeries.year } ?: selSeries.year
-                            Text(
-                                text = listOfNotNull(
-                                    year.takeIf { it.isNotBlank() },
-                                    rating.takeIf { it.isNotBlank() }?.let { "★ $it IMDb" }
-                                ).joinToString("  ·  "),
-                                color = RoyalGold,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                            val plot = state.selectedImdb?.plot?.ifBlank { selSeries.description } ?: selSeries.description
-                            if (plot.isNotBlank()) {
-                                Text(plot, color = TextSecondary, fontSize = 12.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                            }
-                        }
-                    }
-
-                    if (state.seasons.isNotEmpty()) {
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            items(state.seasons, key = { it.id }) { season ->
-                                TvActionButton(
-                                    text = season.name,
-                                    accentColor = if (state.selectedSeason?.id == season.id) RoyalGold else NavySurface,
-                                    contentColor = if (state.selectedSeason?.id == season.id) NavyDeep else Color.White,
-                                    onClick = { vm.selectSeason(season) }
-                                )
-                            }
-                        }
-                    }
-
-                    LazyColumn(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        items(state.episodes, key = { it.id }) { ep ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                TvFocusCard(
-                                    onClick = { vm.playEpisode(selSeries, ep) },
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Text(
-                                            text = "E${ep.episodeNumber}",
-                                            color = RoyalGold,
-                                            fontWeight = FontWeight.ExtraBold,
-                                            fontSize = 12.sp
-                                        )
-                                        Text(
-                                            text = ep.title,
-                                            fontSize = 13.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        Icon(Icons.Default.PlayArrow, contentDescription = null, tint = TurqBright, modifier = Modifier.size(18.dp))
+                                    if (series.rating.isNotBlank()) {
+                                        Text("★ ${series.rating}", color = RoyalGold, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                                     }
                                 }
-                                TvActionButton(
-                                    text = "💬",
-                                    accentColor = NavySurface,
-                                    onClick = { vm.openSubtitlesSearch(ep.seasonNumber, ep.episodeNumber) }
-                                )
                             }
                         }
                     }
@@ -1336,7 +1354,7 @@ private fun FavoritesWorkspace(vm: AppViewModel, state: AppUiState) {
         verticalArrangement = Arrangement.spacedBy(10.dp),
         modifier = Modifier.fillMaxSize()
     ) {
-        items(favChannels, key = { it.uniqueKey }) { ch ->
+        itemsIndexed(favChannels, key = { idx, ch -> "${idx}_${ch.uniqueKey}" }) { _, ch ->
             TvFocusCard(
                 onClick = { vm.playChannel(ch, goFullscreen = true) },
                 onLongClick = { vm.openChannelContextMenu(ch) },
@@ -1404,7 +1422,7 @@ private fun RecordingsWorkspace(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                items(files, key = { it.filePath }) { item ->
+                itemsIndexed(files, key = { idx, item -> "${idx}_${item.filePath}" }) { _, item ->
                     val mb = String.format(Locale.US, "%.1f MB", item.sizeBytes / (1024.0 * 1024.0))
                     Row(
                         modifier = Modifier
@@ -1473,7 +1491,7 @@ private fun ServersWorkspace(vm: AppViewModel, state: AppUiState) {
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                items(state.servers, key = { it.profile.id }) { st ->
+                itemsIndexed(state.servers, key = { idx, st -> "${idx}_${st.profile.id}" }) { _, st ->
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()

@@ -97,6 +97,12 @@ object Loc {
         "Click once to preview · Click again for Fullscreen" to "לחיצה אחת לתצוגה מקדימה · לחיצה שנייה למסך מלא",
         "Loading IMDb info..." to "טוען תקציר ודירוג מ-IMDb...",
         "No synopsis available" to "אין תקציר זמין לסרט זה",
+        "Scroll ▲▼" to "גלול ▲▼",
+        "Series Details" to "פרטי הסדרה ופרקים",
+        "Loading seasons..." to "טוען עונות...",
+        "Loading episodes..." to "טוען פרקים...",
+        "No episodes found" to "לא נמצאו פרקים לעונה זו",
+        "Select a season, then pick an episode" to "בחר עונה ולאחר מכן בחר פרק לניגון",
         "Fit" to "התאם למסך",
         "Stretch" to "מתיחה מלאה",
         "Zoom" to "זום (מילוי)"

@@ -99,7 +99,8 @@ data class SeasonItem(
     val id: String,
     val seasonNumber: Int,
     val name: String,
-    val cmd: String = ""
+    val cmd: String = "",
+    val preloadedEpisodes: List<EpisodeItem> = emptyList()
 )
 
 data class EpisodeItem(

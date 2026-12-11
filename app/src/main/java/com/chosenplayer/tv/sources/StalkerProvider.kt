@@ -385,35 +385,130 @@ class StalkerProvider(
     }
 
     override suspend fun getSeasons(series: SeriesItem): List<SeasonItem> {
-        val rows = extractArray(
-            callJs("series", "get_ordered_list", "movie_id" to series.id, "season_id" to "0", "episode_id" to "0", "p" to "1")
-        )
-        return rows.mapIndexed { idx, r ->
-            val id = r.optString("id", (idx + 1).toString())
-            val name = SharedHttp.pickCleanTitle(r.optString("name", ""), r.optString("title", ""), fallback = "Season ${idx + 1}")
-            val num = Regex("\\d+").find(name)?.value?.toIntOrNull() ?: (idx + 1)
-            SeasonItem(id = id, seasonNumber = num, name = name, cmd = r.optString("cmd", ""))
+        var rows = runCatching {
+            extractArray(callJs("series", "get_ordered_list", "movie_id" to series.id, "season_id" to "0", "episode_id" to "0", "p" to "1", "sortby" to "added"))
+        }.getOrDefault(emptyList())
+        if (rows.isEmpty()) {
+            rows = runCatching {
+                extractArray(callJs("vod", "get_ordered_list", "movie_id" to series.id, "season_id" to "0", "episode_id" to "0", "p" to "1", "sortby" to "added"))
+            }.getOrDefault(emptyList())
         }
+
+        val out = ArrayList<SeasonItem>()
+        rows.forEachIndexed { idx, r ->
+            val rawId = r.optString("id", "").trim()
+            val seasonId = rawId.ifEmpty { "s_${series.id}_${idx + 1}" }
+            val name = SharedHttp.pickCleanTitle(r.optString("name", ""), r.optString("title", ""), fallback = "Season ${idx + 1}")
+            val num = r.optInt("season_number", 0).takeIf { it > 0 }
+                ?: Regex("\\d+").find(name)?.value?.toIntOrNull()
+                ?: (idx + 1)
+            val seasonCmd = r.optString("cmd", "").trim()
+
+            // PC v5.2 logic: parse embedded "series": [1,2,3...] or [{...}] episode array directly inside season row!
+            val preloaded = ArrayList<EpisodeItem>()
+            val rawSeriesArr = r.optJSONArray("series")
+            if (rawSeriesArr != null && rawSeriesArr.length() > 0) {
+                for (ei in 0 until rawSeriesArr.length()) {
+                    val elem = rawSeriesArr.opt(ei)
+                    if (elem is JSONObject) {
+                        val epId = elem.optString("id", "").trim().ifEmpty { "${seasonId}_ep_${ei + 1}" }
+                        val epNum = elem.optInt("episode", elem.optInt("series_number", elem.optInt("number", ei + 1)))
+                        val epTitle = SharedHttp.pickCleanTitle(
+                            elem.optString("name", ""),
+                            elem.optString("title", ""),
+                            fallback = "Episode $epNum"
+                        )
+                        val epCmd = elem.optString("cmd", "").trim().ifEmpty { seasonCmd }
+                        preloaded.add(
+                            EpisodeItem(
+                                serverId = serverId,
+                                seriesId = series.id,
+                                seasonNumber = num,
+                                episodeNumber = epNum,
+                                id = epId,
+                                title = epTitle,
+                                cmd = epCmd
+                            )
+                        )
+                    } else if (elem != null) {
+                        val epNumStr = elem.toString().trim()
+                        val epNum = epNumStr.toIntOrNull() ?: (ei + 1)
+                        preloaded.add(
+                            EpisodeItem(
+                                serverId = serverId,
+                                seriesId = series.id,
+                                seasonNumber = num,
+                                episodeNumber = epNum,
+                                id = "${seasonId}_ep_$epNum",
+                                title = "Episode $epNum",
+                                cmd = seasonCmd
+                            )
+                        )
+                    }
+                }
+            }
+
+            out.add(
+                SeasonItem(
+                    id = seasonId,
+                    seasonNumber = num,
+                    name = if (preloaded.isNotEmpty()) "$name (${preloaded.size})" else name,
+                    cmd = seasonCmd,
+                    preloadedEpisodes = preloaded.sortedBy { it.episodeNumber }
+                )
+            )
+        }
+        return out
     }
 
     override suspend fun getEpisodes(series: SeriesItem, season: SeasonItem): List<EpisodeItem> {
-        val rows = extractArray(
-            callJs("series", "get_ordered_list", "movie_id" to series.id, "season_id" to season.id, "episode_id" to "0", "p" to "1")
-        )
-        return rows.mapIndexed { idx, r ->
-            val id = r.optString("id", "${season.id}_${idx + 1}")
-            val num = r.optInt("series_number", idx + 1)
-            val epTitle = SharedHttp.pickCleanTitle(r.optString("name", ""), r.optString("o_name", ""), r.optString("title", ""), fallback = "Episode $num")
-            EpisodeItem(
-                serverId = serverId,
-                seriesId = series.id,
-                seasonNumber = season.seasonNumber,
-                episodeNumber = num,
-                id = id,
-                title = epTitle,
-                cmd = r.optString("cmd", season.cmd)
-            )
+        if (season.preloadedEpisodes.isNotEmpty()) return season.preloadedEpisodes
+
+        val collected = ArrayList<EpisodeItem>()
+        val seen = HashSet<String>()
+        for (reqType in listOf("series", "vod")) {
+            for (page in 1..6) {
+                val rows = runCatching {
+                    extractArray(
+                        callJs(reqType, "get_ordered_list", "movie_id" to series.id, "season_id" to season.id, "episode_id" to "0", "p" to page.toString(), "sortby" to "added")
+                    )
+                }.getOrDefault(emptyList())
+                if (rows.isEmpty()) break
+                var added = 0
+                rows.forEachIndexed { idx, r ->
+                    // Skip rows that are actually seasons echoed back by the portal
+                    if (r.optString("is_season", "0") == "1") return@forEachIndexed
+                    val rawId = r.optString("id", "").trim()
+                    val epId = rawId.ifEmpty { "${season.id}_p${page}_$idx" }
+                    val num = r.optInt("series_number", r.optInt("episode", r.optInt("episode_number", collected.size + 1)))
+                    val epTitle = SharedHttp.pickCleanTitle(
+                        r.optString("name", ""),
+                        r.optString("o_name", ""),
+                        r.optString("title", ""),
+                        fallback = "Episode $num"
+                    )
+                    val epCmd = r.optString("cmd", "").trim().ifEmpty { season.cmd }
+                    val dedupKey = "$epId|$num|$epTitle"
+                    if (seen.add(dedupKey)) {
+                        collected.add(
+                            EpisodeItem(
+                                serverId = serverId,
+                                seriesId = series.id,
+                                seasonNumber = season.seasonNumber,
+                                episodeNumber = num,
+                                id = epId,
+                                title = epTitle,
+                                cmd = epCmd
+                            )
+                        )
+                        added++
+                    }
+                }
+                if (added == 0 || rows.size < 14) break
+            }
+            if (collected.isNotEmpty()) break
         }
+        return collected.sortedBy { it.episodeNumber }
     }
 
     private fun mapVod(r: JSONObject): VodItem? {

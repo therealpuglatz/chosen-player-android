@@ -2,6 +2,7 @@ package com.chosenplayer.tv.ui
 
 import android.graphics.Color as AndroidColor
 import android.view.KeyEvent
+import android.view.LayoutInflater
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -36,6 +37,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
+import com.chosenplayer.tv.R
 import com.chosenplayer.tv.i18n.Loc
 import com.chosenplayer.tv.player.ActiveRecordingState
 import com.chosenplayer.tv.player.ChosenExoPlayer
@@ -52,7 +54,8 @@ fun ExoPlayerSurface(
 ) {
     AndroidView(
         factory = { ctx ->
-            PlayerView(ctx).apply {
+            val inflated = LayoutInflater.from(ctx).inflate(R.layout.chosen_player_view, null) as PlayerView
+            inflated.apply {
                 player = chosenPlayer.exoPlayer
                 useController = false
                 keepScreenOn = true
@@ -70,7 +73,7 @@ fun ExoPlayerSurface(
         },
         update = { view ->
             if (view.player !== chosenPlayer.exoPlayer) view.player = chosenPlayer.exoPlayer
-            view.resizeMode = resizeMode
+            if (view.resizeMode != resizeMode) view.resizeMode = resizeMode
         },
         modifier = modifier
     )
@@ -156,7 +159,6 @@ private fun TvInteractiveSeekBar(
             )
         }
 
-        // Visual progress track with bright gold scrub thumb
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
@@ -192,8 +194,9 @@ private fun TvInteractiveSeekBar(
     }
 }
 
+// Overlay drawn ON TOP of the single persistent ExoPlayerSurface (0ms instant Fullscreen <-> Preview!)
 @Composable
-fun FullscreenPlayerScreen(
+fun FullscreenControlsOverlay(
     chosenPlayer: ChosenExoPlayer,
     recordingState: ActiveRecordingState,
     hasCatchup: Boolean,
@@ -222,9 +225,8 @@ fun FullscreenPlayerScreen(
 
     LaunchedEffect(showOsd, showTracksDialog, pState.isLive) {
         if (!showTracksDialog) {
-            delay(60)
+            delay(50)
             if (showOsd) {
-                // For VOD / Catchup, put initial focus straight on the interactive Seek Bar (press Down for buttons)
                 if (!pState.isLive) {
                     runCatching { seekBarFocus.requestFocus() }
                 } else {
@@ -239,7 +241,6 @@ fun FullscreenPlayerScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black)
             .focusRequester(rootFocus)
             .focusable(enabled = !showOsd && !showTracksDialog)
             .onPreviewKeyEvent { ev ->
@@ -257,7 +258,6 @@ fun FullscreenPlayerScreen(
                             true
                         }
                     }
-                    // Fix #4: UP goes FORWARD (+1), DOWN goes BACKWARD (-1)!
                     KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_CHANNEL_UP -> {
                         if (!showOsd && pState.isLive) {
                             onZapChannel(+1)
@@ -317,12 +317,6 @@ fun FullscreenPlayerScreen(
                 }
             }
     ) {
-        ExoPlayerSurface(
-            chosenPlayer = chosenPlayer,
-            resizeMode = pState.resizeMode,
-            modifier = Modifier.fillMaxSize()
-        )
-
         if (recordingState.isRecording) {
             val mb = String.format(java.util.Locale.US, "%.1f MB", recordingState.bytesWritten / (1024.0 * 1024.0))
             Row(
@@ -415,7 +409,6 @@ fun FullscreenPlayerScreen(
                     }
                 }
 
-                // Always show the focusable TV Seek Bar for Catchup, VOD, Series, and Recordings!
                 if (!pState.isLive) {
                     TvInteractiveSeekBar(
                         positionMs = pState.positionMs,

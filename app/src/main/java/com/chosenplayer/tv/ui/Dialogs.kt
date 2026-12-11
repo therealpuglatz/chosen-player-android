@@ -7,7 +7,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -61,20 +62,21 @@ fun ChannelActionsDialog(
     onToggleFavorite: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    // Guard against the key-up release of the long-press OK button accidentally firing an option!
+    // Fix #2: Completely swallow residual repeats AND the KeyUp release from the long-press OK
+    // that opened this dialog, no matter how long the user holds OK before releasing!
     val openedAt = remember { SystemClock.elapsedRealtime() }
-    fun guarded(action: () -> Unit) {
-        if (SystemClock.elapsedRealtime() - openedAt >= 550L) action()
-    }
+    var sawFreshKeyDown by remember { mutableStateOf(false) }
 
     val firstFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) {
-        delay(220)
+        delay(120)
         runCatching { firstFocus.requestFocus() }
     }
 
     Dialog(
-        onDismissRequest = { guarded(onDismiss) },
+        onDismissRequest = {
+            if (SystemClock.elapsedRealtime() - openedAt >= 350L) onDismiss()
+        },
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
         Column(
@@ -83,13 +85,32 @@ fun ChannelActionsDialog(
                 .background(NavyPanel, RoundedCornerShape(18.dp))
                 .border(2.dp, RoyalGold.copy(alpha = 0.85f), RoundedCornerShape(18.dp))
                 .onPreviewKeyEvent { ev ->
-                    val elapsed = SystemClock.elapsedRealtime() - openedAt
                     val kc = ev.nativeKeyEvent.keyCode
-                    if (elapsed < 550L && (kc == KeyEvent.KEYCODE_DPAD_CENTER || kc == KeyEvent.KEYCODE_ENTER)) {
-                        // Swallow residual release / repeat from the long-press OK button
-                        true
-                    } else {
-                        false
+                    val isSelectKey = kc == KeyEvent.KEYCODE_DPAD_CENTER ||
+                        kc == KeyEvent.KEYCODE_ENTER ||
+                        kc == KeyEvent.KEYCODE_NUMPAD_ENTER
+                    if (!isSelectKey) return@onPreviewKeyEvent false
+
+                    when (ev.type) {
+                        KeyEventType.KeyDown -> {
+                            if (ev.nativeKeyEvent.repeatCount > 0) {
+                                // Still holding from the original long-press -> swallow!
+                                true
+                            } else {
+                                // Genuine brand-new press after lifting thumb -> arm clicks!
+                                sawFreshKeyDown = true
+                                false
+                            }
+                        }
+                        KeyEventType.KeyUp -> {
+                            if (!sawFreshKeyDown) {
+                                // Release of the long-press OK that opened the dialog -> SWALLOW!
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        else -> false
                     }
                 }
                 .padding(20.dp),
@@ -120,9 +141,8 @@ fun ChannelActionsDialog(
 
             HorizontalDivider(color = NavyBorder)
 
-            // Put Catchup Archive FIRST with initial focus!
             TvFocusCard(
-                onClick = { guarded(onOpenCatchup) },
+                onClick = onOpenCatchup,
                 containerColor = if (channel.hasArchive) Color(0xFF1B5B66) else NavySurface,
                 modifier = Modifier.fillMaxWidth().focusRequester(firstFocus)
             ) {
@@ -141,7 +161,7 @@ fun ChannelActionsDialog(
             }
 
             TvFocusCard(
-                onClick = { guarded(onToggleRecord) },
+                onClick = onToggleRecord,
                 containerColor = if (isRecordingThisChannel) DangerRed.copy(alpha = 0.85f) else Color(0xFF6B242B),
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -166,7 +186,7 @@ fun ChannelActionsDialog(
             }
 
             TvFocusCard(
-                onClick = { guarded(onPlayFullscreen) },
+                onClick = onPlayFullscreen,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
@@ -180,7 +200,7 @@ fun ChannelActionsDialog(
             }
 
             TvFocusCard(
-                onClick = { guarded(onToggleFavorite) },
+                onClick = onToggleFavorite,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
@@ -349,6 +369,213 @@ fun VodDetailsDialog(
                         accentColor = NavySurface,
                         onClick = onDismiss
                     )
+                }
+            }
+        }
+    }
+}
+
+// Fix #4: Dedicated Series Details Modal — Pick Season -> Browse & Pick Episode (Never auto-plays on season click!)
+@Composable
+fun SeriesDetailsDialog(
+    series: SeriesItem,
+    imdb: ImdbMeta?,
+    loadingImdb: Boolean,
+    seasonsLoading: Boolean,
+    episodesLoading: Boolean,
+    seasons: List<SeasonItem>,
+    selectedSeason: SeasonItem?,
+    episodes: List<EpisodeItem>,
+    lang: String,
+    onSelectSeason: (SeasonItem) -> Unit,
+    onPlayEpisode: (EpisodeItem) -> Unit,
+    onSearchEpisodeSubtitles: (EpisodeItem) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val firstSeasonFocus = remember { FocusRequester() }
+    LaunchedEffect(seasons.size) {
+        if (seasons.isNotEmpty()) {
+            delay(80)
+            runCatching { firstSeasonFocus.requestFocus() }
+        }
+    }
+
+    val title = imdb?.title?.ifBlank { series.name } ?: series.name
+    val poster = imdb?.posterUrl?.ifBlank { series.posterUrl } ?: series.posterUrl
+    val year = imdb?.year?.ifBlank { series.year } ?: series.year
+    val rating = imdb?.rating?.ifBlank { series.rating } ?: series.rating
+    val plot = imdb?.plot?.ifBlank { series.description } ?: series.description
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Column(
+            modifier = Modifier
+                .widthIn(min = 560.dp, max = 880.dp)
+                .heightIn(min = 420.dp, max = 600.dp)
+                .background(NavyPanel, RoundedCornerShape(20.dp))
+                .border(2.dp, RoyalGold.copy(alpha = 0.85f), RoundedCornerShape(20.dp))
+                .padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            // Top Header: Poster + IMDb Info + Back button
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                verticalAlignment = Alignment.Top
+            ) {
+                AsyncImage(
+                    model = poster,
+                    contentDescription = title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .width(105.dp)
+                        .height(145.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(NavyDeep)
+                        .border(1.dp, NavyBorder, RoundedCornerShape(12.dp))
+                )
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = Loc.t("Series Details", lang),
+                            color = TurqBright,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                        TvActionButton(
+                            text = Loc.t("Back", lang),
+                            icon = Icons.AutoMirrored.Filled.ArrowBack,
+                            accentColor = NavySurface,
+                            onClick = onDismiss
+                        )
+                    }
+                    Text(
+                        text = title,
+                        color = Color.White,
+                        fontSize = 21.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    val meta = listOfNotNull(
+                        year.takeIf { it.isNotBlank() },
+                        rating.takeIf { it.isNotBlank() }?.let { "★ $it IMDb" }
+                    ).joinToString("   ·   ")
+                    if (meta.isNotBlank()) {
+                        Text(meta, color = RoyalGoldLight, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    }
+                    if (plot.isNotBlank()) {
+                        Text(plot, color = TextSecondary, fontSize = 13.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                    } else if (loadingImdb) {
+                        Text(Loc.t("Loading IMDb info...", lang), color = TextMuted, fontSize = 12.sp)
+                    }
+                }
+            }
+
+            HorizontalDivider(color = NavyBorder)
+
+            // Step 1: Season Selector Row
+            if (seasonsLoading) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    CircularProgressIndicator(color = RoyalGold, modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                    Text(Loc.t("Loading seasons...", lang), color = TextSecondary, fontSize = 14.sp)
+                }
+            } else if (seasons.isNotEmpty()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = Loc.t("Seasons", lang),
+                        color = RoyalGold,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        itemsIndexed(seasons, key = { idx, s -> "${idx}_${s.id}_${s.seasonNumber}" }) { idx, season ->
+                            val isSel = selectedSeason?.id == season.id && selectedSeason.seasonNumber == season.seasonNumber
+                            TvActionButton(
+                                text = season.name,
+                                accentColor = if (isSel) RoyalGold else NavySurface,
+                                contentColor = if (isSel) NavyDeep else Color.White,
+                                modifier = if (idx == 0) Modifier.focusRequester(firstSeasonFocus) else Modifier,
+                                onClick = { onSelectSeason(season) }
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Step 2: Episodes List for Selected Season
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                if (episodesLoading) {
+                    Column(
+                        modifier = Modifier.align(Alignment.Center),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        CircularProgressIndicator(color = RoyalGold)
+                        Text(Loc.t("Loading episodes...", lang), color = TextSecondary, fontSize = 13.sp)
+                    }
+                } else if (episodes.isEmpty()) {
+                    Text(
+                        text = if (seasonsLoading) "" else Loc.t("No episodes found", lang),
+                        color = TextMuted,
+                        fontSize = 14.sp,
+                        modifier = Modifier.align(Alignment.Center)
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        itemsIndexed(episodes, key = { idx, ep -> "${idx}_${ep.id}_${ep.seasonNumber}_${ep.episodeNumber}" }) { _, ep ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                TvFocusCard(
+                                    onClick = { onPlayEpisode(ep) },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        Text(
+                                            text = "S${ep.seasonNumber} E${ep.episodeNumber}",
+                                            color = RoyalGold,
+                                            fontWeight = FontWeight.Black,
+                                            fontSize = 13.sp
+                                        )
+                                        Text(
+                                            text = ep.title,
+                                            color = Color.White,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Icon(Icons.Default.PlayArrow, contentDescription = null, tint = TurqBright, modifier = Modifier.size(20.dp))
+                                    }
+                                }
+                                TvActionButton(
+                                    text = "💬 ${Loc.t("Subtitles", lang)}",
+                                    accentColor = NavySurface,
+                                    onClick = { onSearchEpisodeSubtitles(ep) }
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -664,8 +891,8 @@ fun SubtitlesSearchDialog(
     ) {
         Column(
             modifier = Modifier
-                .widthIn(min = 360.dp, max = 640.dp)
-                .heightIn(min = 260.dp, max = 540.dp)
+                .widthIn(min = 380.dp, max = 660.dp)
+                .heightIn(min = 260.dp, max = 560.dp)
                 .background(NavyPanel, RoundedCornerShape(18.dp))
                 .border(1.5.dp, TurqBright.copy(alpha = 0.75f), RoundedCornerShape(18.dp))
                 .padding(20.dp),
@@ -724,9 +951,11 @@ fun SubtitlesSearchDialog(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(results, key = { it.id }) { sub ->
+                    itemsIndexed(results, key = { idx, sub -> "${idx}_${sub.id}" }) { _, sub ->
+                        val isWizdom = sub.source.contains("Wizdom", ignoreCase = true)
                         TvFocusCard(
                             onClick = { onSelect(sub) },
+                            containerColor = if (isWizdom) Color(0xFF215463) else NavySurface,
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Row(
@@ -739,6 +968,7 @@ fun SubtitlesSearchDialog(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = sub.title,
+                                        color = Color.White,
                                         fontSize = 14.sp,
                                         fontWeight = FontWeight.Bold,
                                         maxLines = 1,
@@ -747,7 +977,8 @@ fun SubtitlesSearchDialog(
                                     Text(
                                         text = "${sub.source} · ${sub.language.uppercase(Locale.ROOT)}",
                                         fontSize = 12.sp,
-                                        color = TurqBright
+                                        color = if (isWizdom) RoyalGoldLight else TurqBright,
+                                        fontWeight = FontWeight.SemiBold
                                     )
                                 }
                                 Text(
@@ -839,7 +1070,7 @@ fun CatchupArchiveDialog(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(programs) { prog ->
+                    itemsIndexed(programs, key = { idx, p -> "${idx}_${p.startUtcMs}" }) { _, prog ->
                         TvFocusCard(
                             onClick = { onPlayProgram(channel, prog) },
                             modifier = Modifier.fillMaxWidth()

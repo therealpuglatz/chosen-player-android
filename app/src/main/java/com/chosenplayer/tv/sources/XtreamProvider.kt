@@ -384,31 +384,16 @@ class XtreamProvider(
 
     private val seriesInfoCache = HashMap<String, JSONObject>()
 
-    private suspend fun getSeriesInfoJson(seriesId: String): JSONObject {
+    private suspend fun getSeriesInfoJson(seriesId: String): JSONObject? {
         seriesInfoCache[seriesId]?.let { return it }
-        val raw = getText(apiUrl("get_series_info", "&series_id=$seriesId"))
-        val obj = JSONObject(raw)
+        val raw = runCatching { getText(apiUrl("get_series_info", "&series_id=$seriesId")).trim() }.getOrDefault("")
+        if (!raw.startsWith("{")) return null
+        val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return null
         seriesInfoCache[seriesId] = obj
         return obj
     }
 
-    override suspend fun getSeasons(series: SeriesItem): List<SeasonItem> {
-        val obj = getSeriesInfoJson(series.id)
-        val epsObj = obj.optJSONObject("episodes") ?: return emptyList()
-        val list = ArrayList<SeasonItem>()
-        val keys = epsObj.keys()
-        while (keys.hasNext()) {
-            val k = keys.next()
-            val num = k.toIntOrNull() ?: 1
-            list.add(SeasonItem(id = k, seasonNumber = num, name = "Season $num"))
-        }
-        return list.sortedBy { it.seasonNumber }
-    }
-
-    override suspend fun getEpisodes(series: SeriesItem, season: SeasonItem): List<EpisodeItem> {
-        val obj = getSeriesInfoJson(series.id)
-        val epsObj = obj.optJSONObject("episodes") ?: return emptyList()
-        val arr = epsObj.optJSONArray(season.id) ?: return emptyList()
+    private fun parseXtreamEpisodeArray(seriesId: String, seasonNum: Int, arr: org.json.JSONArray): List<EpisodeItem> {
         val uEnc = URLEncoder.encode(username, "UTF-8")
         val pEnc = URLEncoder.encode(password, "UTF-8")
         val list = ArrayList<EpisodeItem>(arr.length())
@@ -416,15 +401,15 @@ class XtreamProvider(
             val e = arr.optJSONObject(i) ?: continue
             val epId = e.optString("id", "").trim()
             if (epId.isEmpty()) continue
-            val epNum = e.optInt("episode_num", i + 1)
-            val title = e.optString("title", "Episode $epNum").trim()
+            val epNum = e.optString("episode_num", "").toIntOrNull() ?: (i + 1)
+            val title = SharedHttp.pickCleanTitle(e.optString("title", ""), e.optString("name", ""), fallback = "Episode $epNum")
             val ext = e.optString("container_extension", "mp4").trim().trimStart('.').ifBlank { "mp4" }
             val url = "$baseUrl/series/$uEnc/$pEnc/$epId.$ext"
             list.add(
                 EpisodeItem(
                     serverId = serverId,
-                    seriesId = series.id,
-                    seasonNumber = season.seasonNumber,
+                    seriesId = seriesId,
+                    seasonNumber = seasonNum,
                     episodeNumber = epNum,
                     id = epId,
                     title = title,
@@ -434,6 +419,39 @@ class XtreamProvider(
             )
         }
         return list.sortedBy { it.episodeNumber }
+    }
+
+    override suspend fun getSeasons(series: SeriesItem): List<SeasonItem> {
+        val obj = getSeriesInfoJson(series.id) ?: return emptyList()
+        val list = ArrayList<SeasonItem>()
+        val epsRaw = obj.opt("episodes")
+        if (epsRaw is JSONObject) {
+            val keys = epsRaw.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val num = k.toIntOrNull() ?: (list.size + 1)
+                val epArr = epsRaw.optJSONArray(k) ?: continue
+                val eps = parseXtreamEpisodeArray(series.id, num, epArr)
+                if (eps.isNotEmpty()) {
+                    list.add(SeasonItem(id = k, seasonNumber = num, name = "Season $num (${eps.size})", preloadedEpisodes = eps))
+                }
+            }
+        } else if (epsRaw is org.json.JSONArray) {
+            // Some Xtream servers return "episodes": [ [...], [...] ] as a JSONArray!
+            for (i in 0 until epsRaw.length()) {
+                val epArr = epsRaw.optJSONArray(i) ?: continue
+                val num = i + 1
+                val eps = parseXtreamEpisodeArray(series.id, num, epArr)
+                if (eps.isNotEmpty()) {
+                    list.add(SeasonItem(id = num.toString(), seasonNumber = num, name = "Season $num (${eps.size})", preloadedEpisodes = eps))
+                }
+            }
+        }
+        return list.sortedBy { it.seasonNumber }
+    }
+
+    override suspend fun getEpisodes(series: SeriesItem, season: SeasonItem): List<EpisodeItem> {
+        return season.preloadedEpisodes
     }
 
     override suspend fun resolveLiveUrl(channel: ChannelItem): Pair<String, Map<String, String>> =

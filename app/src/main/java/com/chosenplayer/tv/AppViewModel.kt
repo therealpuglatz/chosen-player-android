@@ -53,6 +53,7 @@ data class AppUiState(
     val servers: List<RuntimeServerState> = emptyList(),
     val activeServerId: String? = null,
     val selectedCategoryId: String = "*",
+    val categorySwitchNonce: Int = 0,
     val liveSearchQuery: String = "",
     val selectedChannel: ChannelItem? = null,
     val previewingChannelKey: String? = null,
@@ -79,6 +80,9 @@ data class AppUiState(
     val seriesSearchQuery: String = "",
     val seriesLoading: Boolean = false,
     val selectedSeries: SeriesItem? = null,
+    val seriesDetailsItem: SeriesItem? = null,
+    val seasonsLoading: Boolean = false,
+    val episodesLoading: Boolean = false,
     val seasons: List<SeasonItem> = emptyList(),
     val selectedSeason: SeasonItem? = null,
     val episodes: List<EpisodeItem> = emptyList(),
@@ -118,6 +122,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private var imdbJob: Job? = null
     private var focusEpgJob: Job? = null
+    private var seriesLoadJob: Job? = null
     private var activeLiveList: List<ChannelItem> = emptyList()
 
     init {
@@ -129,7 +134,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val savedServers = storage.loadServers()
         val favs = storage.loadFavorites()
 
-        // Respect Disconnect! Only auto-connect if lastServerId is non-blank AND still exists
         val startupServerId = settings.lastServerId
             .takeIf { it.isNotBlank() && savedServers.any { s -> s.id == it } }
 
@@ -287,7 +291,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
 
-        // Clear lastServerId so restarting the app waits on the Servers screen instead of reconnecting!
         val curSettings = storage.loadSettings()
         val anotherOnline = _ui.value.servers.firstOrNull { it.connected && it.profile.id != serverId }?.profile?.id ?: ""
         if (curSettings.lastServerId == serverId || anotherOnline.isEmpty()) {
@@ -362,6 +365,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 _ui.value = _ui.value.copy(
                     activeServerId = serverId,
                     selectedCategoryId = savedCatId,
+                    liveSearchQuery = "",
                     selectedChannel = lastCh ?: liveChs.firstOrNull(),
                     vodItems = emptyList(),
                     seriesItems = emptyList(),
@@ -400,11 +404,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun selectActiveServer(serverId: String) {
         val savedCat = storage.loadSettings().lastCategoryByServer[serverId] ?: "*"
-        _ui.value = _ui.value.copy(activeServerId = serverId, selectedCategoryId = savedCat, vodItems = emptyList(), seriesItems = emptyList())
+        _ui.value = _ui.value.copy(
+            activeServerId = serverId,
+            selectedCategoryId = savedCat,
+            liveSearchQuery = "",
+            categorySwitchNonce = _ui.value.categorySwitchNonce + 1,
+            vodItems = emptyList(),
+            seriesItems = emptyList()
+        )
     }
 
+    // Fix #5: Selecting ANY category immediately clears liveSearchQuery so channels switch right away!
     fun selectCategory(catId: String) {
-        _ui.value = _ui.value.copy(selectedCategoryId = catId)
+        _ui.value = _ui.value.copy(
+            selectedCategoryId = catId,
+            liveSearchQuery = "",
+            categorySwitchNonce = _ui.value.categorySwitchNonce + 1
+        )
         val srvId = _ui.value.activeServerId ?: return
         val cur = storage.loadSettings()
         val cats = cur.lastCategoryByServer.toMutableMap()
@@ -483,7 +499,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         onChannelFocused(channel)
     }
 
-    // 1st click plays in small preview; 2nd click on the already-previewing channel opens Fullscreen!
+    // 1st click plays in small preview; 2nd click on the already-previewing channel expands to Fullscreen instantly (0ms)!
     fun onChannelClickedInLiveList(channel: ChannelItem, isCompactPhone: Boolean) {
         if (isCompactPhone) {
             playChannel(channel, goFullscreen = true)
@@ -705,7 +721,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val items = runCatching {
                 if (searchQuery.trim().length >= 2) prov.searchVod(searchQuery.trim())
                 else prov.getVodItems(categoryId, 1).first
-            }.getOrDefault(emptyList())
+            }.getOrDefault(emptyList()).distinctBy { it.uniqueKey }
             _ui.value = _ui.value.copy(vodItems = items, vodLoading = false)
         }
     }
@@ -715,12 +731,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _ui.value = _ui.value.copy(selectedVod = item, selectedImdb = null, imdbLoading = true)
         imdbJob?.cancel()
         imdbJob = viewModelScope.launch {
-            val meta = imdbService.lookup(item.originalName.ifBlank { item.name }, isSeries = false)
+            val meta = runCatching { imdbService.lookup(item.originalName.ifBlank { item.name }, isSeries = false) }.getOrNull()
             _ui.value = _ui.value.copy(selectedImdb = meta, imdbLoading = false)
         }
     }
 
-    // Clicking a VOD movie opens the full IMDb Details modal (Play / Subtitles / Back) instead of playing right away!
     fun openVodDetails(item: VodItem) {
         _ui.value = _ui.value.copy(vodDetailsItem = item)
         selectVod(item)
@@ -756,15 +771,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val items = runCatching {
                 if (searchQuery.trim().length >= 2) prov.searchSeries(searchQuery.trim())
                 else prov.getSeriesItems(categoryId, 1).first
-            }.getOrDefault(emptyList())
+            }.getOrDefault(emptyList()).distinctBy { it.uniqueKey }
             _ui.value = _ui.value.copy(seriesItems = items, seriesLoading = false)
         }
     }
 
-    fun selectSeries(item: SeriesItem) {
+    // Fix #4: Open dedicated Series Details Modal (Seasons -> Episodes -> Pick Episode to Play)
+    fun openSeriesDetails(item: SeriesItem) {
         val prov = providers[item.serverId] ?: return
         _ui.value = _ui.value.copy(
             selectedSeries = item,
+            seriesDetailsItem = item,
+            seasonsLoading = true,
+            episodesLoading = false,
             seasons = emptyList(),
             selectedSeason = null,
             episodes = emptyList(),
@@ -773,30 +792,62 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         )
         imdbJob?.cancel()
         imdbJob = viewModelScope.launch {
-            val meta = imdbService.lookup(item.originalName.ifBlank { item.name }, isSeries = true)
+            val meta = runCatching { imdbService.lookup(item.originalName.ifBlank { item.name }, isSeries = true) }.getOrNull()
             _ui.value = _ui.value.copy(selectedImdb = meta, imdbLoading = false)
         }
-        viewModelScope.launch {
-            val seas = runCatching { prov.getSeasons(item) }.getOrDefault(emptyList())
-            val firstSeason = seas.firstOrNull()
-            val eps = if (firstSeason != null) runCatching { prov.getEpisodes(item, firstSeason) }.getOrDefault(emptyList()) else emptyList()
-            _ui.value = _ui.value.copy(seasons = seas, selectedSeason = firstSeason, episodes = eps)
+        seriesLoadJob?.cancel()
+        seriesLoadJob = viewModelScope.launch {
+            try {
+                val seas = runCatching { prov.getSeasons(item) }.getOrDefault(emptyList())
+                val firstSeason = seas.firstOrNull()
+                _ui.value = _ui.value.copy(
+                    seasonsLoading = false,
+                    seasons = seas,
+                    selectedSeason = firstSeason,
+                    episodesLoading = firstSeason != null && firstSeason.preloadedEpisodes.isEmpty(),
+                    episodes = firstSeason?.preloadedEpisodes ?: emptyList()
+                )
+                if (firstSeason != null && firstSeason.preloadedEpisodes.isEmpty()) {
+                    val eps = runCatching { prov.getEpisodes(item, firstSeason) }.getOrDefault(emptyList())
+                    _ui.value = _ui.value.copy(episodesLoading = false, episodes = eps)
+                }
+            } catch (t: Throwable) {
+                _ui.value = _ui.value.copy(
+                    seasonsLoading = false,
+                    episodesLoading = false,
+                    statusBanner = "Series error: ${t.message}"
+                )
+            }
         }
     }
 
+    fun closeSeriesDetails() {
+        _ui.value = _ui.value.copy(seriesDetailsItem = null)
+    }
+
+    // Selecting a season ONLY switches/loads its episode list — NEVER auto-plays!
     fun selectSeason(season: SeasonItem) {
         val series = _ui.value.selectedSeries ?: return
         val prov = providers[series.serverId] ?: return
-        _ui.value = _ui.value.copy(selectedSeason = season, episodes = emptyList())
-        viewModelScope.launch {
+        if (season.preloadedEpisodes.isNotEmpty()) {
+            _ui.value = _ui.value.copy(
+                selectedSeason = season,
+                episodesLoading = false,
+                episodes = season.preloadedEpisodes
+            )
+            return
+        }
+        _ui.value = _ui.value.copy(selectedSeason = season, episodesLoading = true, episodes = emptyList())
+        seriesLoadJob?.cancel()
+        seriesLoadJob = viewModelScope.launch {
             val eps = runCatching { prov.getEpisodes(series, season) }.getOrDefault(emptyList())
-            _ui.value = _ui.value.copy(episodes = eps)
+            _ui.value = _ui.value.copy(episodesLoading = false, episodes = eps)
         }
     }
 
     fun playEpisode(series: SeriesItem, ep: EpisodeItem) {
         val prov = providers[ep.serverId] ?: return
-        _ui.value = _ui.value.copy(isFullscreen = true)
+        _ui.value = _ui.value.copy(seriesDetailsItem = null, isFullscreen = true)
         viewModelScope.launch {
             try {
                 val (url, headers) = prov.resolveEpisodeUrl(ep)
@@ -813,10 +864,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    // ==================== SUBTITLES ====================
+    // ==================== SUBTITLES (PC-PARITY WIZDOM + OPENSUBTITLES) ====================
 
     fun openSubtitlesSearch(season: Int? = null, episode: Int? = null) {
         val imdbId = _ui.value.selectedImdb?.imdbId ?: ""
+        val rawTitle = _ui.value.selectedVod?.originalName?.ifBlank { _ui.value.selectedVod?.name }
+            ?: _ui.value.selectedSeries?.originalName?.ifBlank { _ui.value.selectedSeries?.name }
+            ?: player.state.value.title
+        val cleanTitle = imdbService.cleanMediaTitle(rawTitle)
+
         _ui.value = _ui.value.copy(
             showSubtitlesDialog = true,
             subtitlesLoading = true,
@@ -825,12 +881,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         )
         viewModelScope.launch {
             var resolvedId = imdbId
-            if (resolvedId.isBlank()) {
-                val title = _ui.value.selectedVod?.name ?: _ui.value.selectedSeries?.name ?: player.state.value.title
-                val meta = imdbService.lookup(title, season != null)
+            if (resolvedId.isBlank() && cleanTitle.isNotBlank()) {
+                val meta = runCatching { imdbService.lookup(cleanTitle, season != null) }.getOrNull()
                 resolvedId = meta?.imdbId ?: ""
             }
-            val list = if (resolvedId.isNotBlank()) subtitleService.search(resolvedId, season, episode) else emptyList()
+            val list = runCatching {
+                subtitleService.search(resolvedId, cleanTitle, season, episode)
+            }.getOrDefault(emptyList())
             _ui.value = _ui.value.copy(subtitlesLoading = false, subtitleResults = list)
         }
     }
