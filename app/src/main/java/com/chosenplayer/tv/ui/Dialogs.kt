@@ -1,5 +1,7 @@
 package com.chosenplayer.tv.ui
 
+import android.os.SystemClock
+import android.view.KeyEvent
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -8,18 +10,24 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -27,6 +35,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
+import coil.compose.AsyncImage
 import com.chosenplayer.tv.i18n.Loc
 import com.chosenplayer.tv.model.*
 import com.chosenplayer.tv.player.ChosenExoPlayer
@@ -52,21 +61,37 @@ fun ChannelActionsDialog(
     onToggleFavorite: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    // Guard against the key-up release of the long-press OK button accidentally firing an option!
+    val openedAt = remember { SystemClock.elapsedRealtime() }
+    fun guarded(action: () -> Unit) {
+        if (SystemClock.elapsedRealtime() - openedAt >= 550L) action()
+    }
+
     val firstFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) {
-        delay(50)
+        delay(220)
         runCatching { firstFocus.requestFocus() }
     }
 
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { guarded(onDismiss) },
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
         Column(
             modifier = Modifier
-                .widthIn(min = 340.dp, max = 500.dp)
+                .widthIn(min = 360.dp, max = 520.dp)
                 .background(NavyPanel, RoundedCornerShape(18.dp))
-                .border(1.8.dp, RoyalGold.copy(alpha = 0.75f), RoundedCornerShape(18.dp))
+                .border(2.dp, RoyalGold.copy(alpha = 0.85f), RoundedCornerShape(18.dp))
+                .onPreviewKeyEvent { ev ->
+                    val elapsed = SystemClock.elapsedRealtime() - openedAt
+                    val kc = ev.nativeKeyEvent.keyCode
+                    if (elapsed < 550L && (kc == KeyEvent.KEYCODE_DPAD_CENTER || kc == KeyEvent.KEYCODE_ENTER)) {
+                        // Swallow residual release / repeat from the long-press OK button
+                        true
+                    } else {
+                        false
+                    }
+                }
                 .padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
@@ -79,7 +104,7 @@ fun ChannelActionsDialog(
             Text(
                 text = channel.name,
                 color = Color.White,
-                fontSize = 19.sp,
+                fontSize = 20.sp,
                 fontWeight = FontWeight.ExtraBold,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
@@ -95,25 +120,11 @@ fun ChannelActionsDialog(
 
             HorizontalDivider(color = NavyBorder)
 
+            // Put Catchup Archive FIRST with initial focus!
             TvFocusCard(
-                onClick = onPlayFullscreen,
+                onClick = { guarded(onOpenCatchup) },
+                containerColor = if (channel.hasArchive) Color(0xFF1B5B66) else NavySurface,
                 modifier = Modifier.fillMaxWidth().focusRequester(firstFocus)
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Icon(Icons.Default.PlayArrow, contentDescription = null, tint = RoyalGold)
-                    Text(Loc.t("Watch Fullscreen", lang), fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                }
-            }
-
-            // Catchup Archive option (prominent when channel has archive, also available to check)
-            TvFocusCard(
-                onClick = onOpenCatchup,
-                containerColor = if (channel.hasArchive) Color(0xFF17454D) else NavySurface,
-                modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
@@ -129,10 +140,9 @@ fun ChannelActionsDialog(
                 }
             }
 
-            // Live Recording option
             TvFocusCard(
-                onClick = onToggleRecord,
-                containerColor = if (isRecordingThisChannel) DangerRed.copy(alpha = 0.75f) else Color(0xFF4C1D24),
+                onClick = { guarded(onToggleRecord) },
+                containerColor = if (isRecordingThisChannel) DangerRed.copy(alpha = 0.85f) else Color(0xFF6B242B),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
@@ -143,7 +153,7 @@ fun ChannelActionsDialog(
                     Icon(
                         imageVector = if (isRecordingThisChannel) Icons.Default.Stop else Icons.Default.FiberManualRecord,
                         contentDescription = null,
-                        tint = if (isRecordingThisChannel) Color.White else Color(0xFFF87171)
+                        tint = if (isRecordingThisChannel) Color.White else Color(0xFFFCA5A5)
                     )
                     Text(
                         text = if (isRecordingThisChannel) Loc.t("Stop Recording", lang)
@@ -155,9 +165,22 @@ fun ChannelActionsDialog(
                 }
             }
 
-            // Favorites toggle
             TvFocusCard(
-                onClick = onToggleFavorite,
+                onClick = { guarded(onPlayFullscreen) },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(Icons.Default.PlayArrow, contentDescription = null, tint = RoyalGold)
+                    Text(Loc.t("Watch Fullscreen", lang), fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                }
+            }
+
+            TvFocusCard(
+                onClick = { guarded(onToggleFavorite) },
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
@@ -188,6 +211,150 @@ fun ChannelActionsDialog(
     }
 }
 
+@Composable
+fun VodDetailsDialog(
+    movie: VodItem,
+    imdb: ImdbMeta?,
+    loadingImdb: Boolean,
+    lang: String,
+    onPlay: () -> Unit,
+    onSubtitles: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val playFocus = remember { FocusRequester() }
+    LaunchedEffect(movie.uniqueKey) {
+        delay(80)
+        runCatching { playFocus.requestFocus() }
+    }
+
+    val title = imdb?.title?.ifBlank { movie.name } ?: movie.name
+    val poster = imdb?.posterUrl?.ifBlank { movie.posterUrl } ?: movie.posterUrl
+    val year = imdb?.year?.ifBlank { movie.year } ?: movie.year
+    val rating = imdb?.rating?.ifBlank { movie.rating } ?: movie.rating
+    val genres = imdb?.genres?.ifBlank { movie.categoryName } ?: movie.categoryName
+    val cast = imdb?.cast ?: ""
+    val plot = imdb?.plot?.ifBlank { movie.description } ?: movie.description
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Row(
+            modifier = Modifier
+                .widthIn(min = 520.dp, max = 820.dp)
+                .heightIn(min = 340.dp, max = 520.dp)
+                .background(NavyPanel, RoundedCornerShape(20.dp))
+                .border(2.dp, RoyalGold.copy(alpha = 0.8f), RoundedCornerShape(20.dp))
+                .padding(22.dp),
+            horizontalArrangement = Arrangement.spacedBy(20.dp)
+        ) {
+            AsyncImage(
+                model = poster,
+                contentDescription = title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .width(210.dp)
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(NavyDeep)
+                    .border(1.dp, NavyBorder, RoundedCornerShape(14.dp))
+            )
+
+            Column(
+                modifier = Modifier.weight(1f).fillMaxHeight(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = Loc.t("Movie Details", lang),
+                    color = TurqBright,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.ExtraBold
+                )
+                Text(
+                    text = title,
+                    color = Color.White,
+                    fontSize = 23.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+
+                val metaLine = listOfNotNull(
+                    year.takeIf { it.isNotBlank() },
+                    rating.takeIf { it.isNotBlank() }?.let { "★ $it IMDb" },
+                    genres.takeIf { it.isNotBlank() }
+                ).joinToString("   ·   ")
+
+                if (metaLine.isNotBlank()) {
+                    Text(metaLine, color = RoyalGoldLight, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                }
+
+                if (loadingImdb) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        CircularProgressIndicator(color = RoyalGold, modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        Text(Loc.t("Loading IMDb info...", lang), color = TextMuted, fontSize = 13.sp)
+                    }
+                }
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .background(NavySurface.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
+                        .padding(14.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = plot.ifBlank { Loc.t("No synopsis available", lang) },
+                        color = Color.White,
+                        fontSize = 15.sp,
+                        lineHeight = 22.sp
+                    )
+                    if (cast.isNotBlank()) {
+                        HorizontalDivider(color = NavyBorder)
+                        Text(
+                            text = "${Loc.t("Cast", lang)}: $cast",
+                            color = TextSecondary,
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    TvActionButton(
+                        text = Loc.t("Play Movie", lang),
+                        icon = Icons.Default.PlayArrow,
+                        accentColor = RoyalGold,
+                        contentColor = NavyDeep,
+                        modifier = Modifier.focusRequester(playFocus),
+                        onClick = onPlay
+                    )
+                    TvActionButton(
+                        text = Loc.t("Subtitles", lang),
+                        icon = Icons.Default.Subtitles,
+                        accentColor = TurqAccent,
+                        onClick = onSubtitles
+                    )
+                    TvActionButton(
+                        text = Loc.t("Back", lang),
+                        icon = Icons.AutoMirrored.Filled.ArrowBack,
+                        accentColor = NavySurface,
+                        onClick = onDismiss
+                    )
+                }
+            }
+        }
+    }
+}
+
 @OptIn(UnstableApi::class)
 @Composable
 fun TracksSelectionDialog(
@@ -211,7 +378,7 @@ fun TracksSelectionDialog(
                 .widthIn(min = 340.dp, max = 560.dp)
                 .heightIn(max = 520.dp)
                 .background(NavyPanel, RoundedCornerShape(18.dp))
-                .border(1.5.dp, RoyalGold.copy(alpha = 0.65f), RoundedCornerShape(18.dp))
+                .border(1.5.dp, RoyalGold.copy(alpha = 0.75f), RoundedCornerShape(18.dp))
                 .padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -345,6 +512,7 @@ fun ServerEditorDialog(
         unfocusedLabelColor = TextMuted,
         cursorColor = RoyalGold
     )
+    val noAutoCorrect = KeyboardOptions(autoCorrectEnabled = false)
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -352,10 +520,10 @@ fun ServerEditorDialog(
     ) {
         Column(
             modifier = Modifier
-                .widthIn(min = 360.dp, max = 600.dp)
+                .widthIn(min = 380.dp, max = 620.dp)
                 .heightIn(max = 620.dp)
                 .background(NavyPanel, RoundedCornerShape(18.dp))
-                .border(1.5.dp, RoyalGold.copy(alpha = 0.65f), RoundedCornerShape(18.dp))
+                .border(1.8.dp, RoyalGold.copy(alpha = 0.75f), RoundedCornerShape(18.dp))
                 .padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -391,6 +559,7 @@ fun ServerEditorDialog(
                     onValueChange = { name = it },
                     label = { Text(Loc.t("Server Name", lang)) },
                     singleLine = true,
+                    keyboardOptions = noAutoCorrect,
                     colors = fieldColors,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -409,6 +578,7 @@ fun ServerEditorDialog(
                         )
                     },
                     singleLine = true,
+                    keyboardOptions = noAutoCorrect,
                     colors = fieldColors,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -419,6 +589,7 @@ fun ServerEditorDialog(
                         onValueChange = { username = it },
                         label = { Text(Loc.t("Username", lang)) },
                         singleLine = true,
+                        keyboardOptions = noAutoCorrect,
                         colors = fieldColors,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -426,8 +597,8 @@ fun ServerEditorDialog(
                         value = password,
                         onValueChange = { password = it },
                         label = { Text(Loc.t("Password", lang)) },
-                        visualTransformation = PasswordVisualTransformation(),
                         singleLine = true,
+                        keyboardOptions = noAutoCorrect,
                         colors = fieldColors,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -438,6 +609,7 @@ fun ServerEditorDialog(
                         label = { Text(Loc.t("MAC Address", lang)) },
                         placeholder = { Text("00:1A:79:XX:XX:XX", color = TextMuted) },
                         singleLine = true,
+                        keyboardOptions = noAutoCorrect,
                         colors = fieldColors,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -448,6 +620,7 @@ fun ServerEditorDialog(
                     onValueChange = { customEpg = it },
                     label = { Text(Loc.t("Custom EPG URL (Optional)", lang)) },
                     singleLine = true,
+                    keyboardOptions = noAutoCorrect,
                     colors = fieldColors,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -466,7 +639,7 @@ fun ServerEditorDialog(
                     text = Loc.t("Save", lang),
                     accentColor = RoyalGold,
                     contentColor = NavyDeep,
-                    enabled = url.trim().startsWith("http", ignoreCase = true),
+                    enabled = url.trim().length >= 4,
                     onClick = {
                         onSave(existing?.id, name, type, url, username, password, mac, customEpg)
                     }
@@ -494,7 +667,7 @@ fun SubtitlesSearchDialog(
                 .widthIn(min = 360.dp, max = 640.dp)
                 .heightIn(min = 260.dp, max = 540.dp)
                 .background(NavyPanel, RoundedCornerShape(18.dp))
-                .border(1.5.dp, TurqBright.copy(alpha = 0.7f), RoundedCornerShape(18.dp))
+                .border(1.5.dp, TurqBright.copy(alpha = 0.75f), RoundedCornerShape(18.dp))
                 .padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -613,7 +786,7 @@ fun CatchupArchiveDialog(
                 .widthIn(min = 380.dp, max = 680.dp)
                 .heightIn(min = 280.dp, max = 580.dp)
                 .background(NavyPanel, RoundedCornerShape(18.dp))
-                .border(1.5.dp, RoyalGold.copy(alpha = 0.7f), RoundedCornerShape(18.dp))
+                .border(1.5.dp, RoyalGold.copy(alpha = 0.75f), RoundedCornerShape(18.dp))
                 .padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {

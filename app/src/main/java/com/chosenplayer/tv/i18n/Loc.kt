@@ -91,6 +91,12 @@ object Loc {
         "Update failed" to "העדכון נכשל",
         "Expires" to "תוקף",
         "Cast" to "שחקנים",
+        "Play Movie" to "נגן סרט",
+        "Movie Details" to "פרטי הסרט (IMDb)",
+        "Use Left/Right to seek" to "השתמש בחיצי ימינה/שמאלה לדילוג",
+        "Click once to preview · Click again for Fullscreen" to "לחיצה אחת לתצוגה מקדימה · לחיצה שנייה למסך מלא",
+        "Loading IMDb info..." to "טוען תקציר ודירוג מ-IMDb...",
+        "No synopsis available" to "אין תקציר זמין לסרט זה",
         "Fit" to "התאם למסך",
         "Stretch" to "מתיחה מלאה",
         "Zoom" to "זום (מילוי)"

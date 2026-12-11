@@ -497,13 +497,50 @@ class StalkerProvider(
     }
 
     private fun extractHttpUrl(raw: String): String {
-        val s = raw.replace("\\/", "/").trim()
+        var s = raw.replace("\\/", "/").trim()
         val idx = s.indexOf("http://").takeIf { it >= 0 }
             ?: s.indexOf("https://").takeIf { it >= 0 }
             ?: s.indexOf("rtsp://")
         if (idx < 0) return ""
-        return s.substring(idx).trim().substringBefore(' ').trim()
+        s = s.substring(idx).trim()
+        // Only split on whitespace if followed by a second flag/token, else encode spaces in media filenames
+        val spaceIdx = s.indexOf(' ')
+        if (spaceIdx > 0) {
+            val tail = s.substring(spaceIdx + 1).trim()
+            if (tail.startsWith("-") || tail.startsWith("http", true)) {
+                s = s.substring(0, spaceIdx)
+            } else {
+                s = s.replace(" ", "%20")
+            }
+        }
+        // Rewrite http://localhost/... or http://127.0.0.1/... to the portal's actual host
+        if (s.startsWith("http://localhost", true) || s.startsWith("http://127.0.0.1", true)) {
+            runCatching {
+                val portalUri = URI(endpointUrl)
+                val targetUri = URI(s)
+                val pathAndQuery = (targetUri.rawPath ?: "") + (targetUri.rawQuery?.let { "?$it" } ?: "")
+                s = "${portalUri.scheme}://${portalUri.authority}$pathAndQuery"
+            }
+        }
+        return s.trim()
     }
+
+    private suspend fun isStreamReachable(url: String, headers: Map<String, String>): Boolean =
+        withContext(Dispatchers.IO) {
+            try {
+                val reqBuilder = Request.Builder()
+                    .url(url)
+                    .header("Range", "bytes=0-2047")
+                for ((k, v) in headers) if (v.isNotBlank()) reqBuilder.header(k, v)
+                SharedHttp.client.newCall(reqBuilder.build()).execute().use { resp ->
+                    val code = resp.code
+                    val ct = (resp.header("Content-Type") ?: "").lowercase(Locale.ROOT)
+                    (code in 200..299 || code == 206) && !ct.contains("text/html")
+                }
+            } catch (_: Exception) {
+                false
+            }
+        }
 
     private fun resolveAbsoluteUrl(raw: String): String {
         val s = raw.trim()
@@ -528,18 +565,27 @@ class StalkerProvider(
     }
 
     override suspend fun resolveVodUrl(item: VodItem): Pair<String, Map<String, String>> {
-        suspend fun resolveAttempt(): String {
-            val candidates = LinkedHashSet<String>()
-            if (item.cmd.isNotBlank()) candidates.add(item.cmd.trim())
-            if (item.id.isNotBlank()) candidates.add("/media/file_${item.id}.mpg")
+        val headers = buildStreamHeaders()
 
-            // Try direct create_link with item cmd / file_<id>.mpg
-            for (c in candidates) {
-                val u = runCatching { tryCreateLink("vod", c, "") }.getOrDefault("")
-                if (u.isNotEmpty()) return u
+        suspend fun resolveAttempt(): String {
+            val resolvedUrls = LinkedHashSet<String>()
+
+            // 1. If the movie already carries an explicit cmd, try create_link on it first
+            val rawCmd = item.cmd.trim()
+            if (rawCmd.isNotEmpty()) {
+                val u = runCatching { tryCreateLink("vod", rawCmd, "") }.getOrDefault("")
+                if (u.isNotEmpty()) {
+                    if (isStreamReachable(u, headers)) return u
+                    resolvedUrls.add(u)
+                }
+                val direct = extractHttpUrl(rawCmd)
+                if (direct.isNotEmpty()) {
+                    if (isStreamReachable(direct, headers)) return direct
+                    resolvedUrls.add(direct)
+                }
             }
 
-            // Ministra v5+ portals often require fetching the movie's file list via movie_id first
+            // 2. Ministra v5+ movie_id file lookup (real file_id differs from movie_id!)
             val fileRows = runCatching {
                 extractArray(callJs("vod", "get_ordered_list", "movie_id" to item.id, "season_id" to "0", "episode_id" to "0", "p" to "1"))
             }.getOrDefault(emptyList())
@@ -547,19 +593,33 @@ class StalkerProvider(
             for (row in fileRows) {
                 val fCmd = row.optString("cmd", "").trim()
                 val fId = row.optString("id", "").trim()
-                if (fCmd.isNotEmpty()) {
-                    val u = runCatching { tryCreateLink("vod", fCmd, "") }.getOrDefault("")
-                    if (u.isNotEmpty()) return u
-                    val direct = extractHttpUrl(fCmd)
-                    if (direct.isNotEmpty()) return direct
-                }
-                if (fId.isNotEmpty()) {
-                    val u = runCatching { tryCreateLink("vod", "/media/file_$fId.mpg", "") }.getOrDefault("")
-                    if (u.isNotEmpty()) return u
+                val subCmds = LinkedHashSet<String>()
+                if (fCmd.isNotEmpty()) subCmds.add(fCmd)
+                if (fId.isNotEmpty()) subCmds.add("/media/file_$fId.mpg")
+                for (sc in subCmds) {
+                    val u = runCatching { tryCreateLink("vod", sc, "") }.getOrDefault("")
+                    if (u.isNotEmpty()) {
+                        if (isStreamReachable(u, headers)) return u
+                        resolvedUrls.add(u)
+                    }
+                    val direct = extractHttpUrl(sc)
+                    if (direct.isNotEmpty()) {
+                        if (isStreamReachable(direct, headers)) return direct
+                        resolvedUrls.add(direct)
+                    }
                 }
             }
 
-            return extractHttpUrl(item.cmd)
+            // 3. Fallback: classic Stalker /media/file_<movie_id>.mpg
+            if (item.id.isNotBlank()) {
+                val u = runCatching { tryCreateLink("vod", "/media/file_${item.id}.mpg", "") }.getOrDefault("")
+                if (u.isNotEmpty()) {
+                    if (isStreamReachable(u, headers)) return u
+                    resolvedUrls.add(u)
+                }
+            }
+
+            return resolvedUrls.firstOrNull() ?: ""
         }
 
         var url = resolveAttempt()
@@ -570,7 +630,7 @@ class StalkerProvider(
         if (url.isEmpty()) {
             throw IllegalStateException("Portal did not return a playable VOD URL for ${item.name}")
         }
-        return url to buildStreamHeaders()
+        return url to headers
     }
 
     override suspend fun resolveEpisodeUrl(episode: EpisodeItem): Pair<String, Map<String, String>> {

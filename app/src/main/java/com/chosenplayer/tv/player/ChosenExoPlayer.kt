@@ -8,20 +8,24 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.ui.AspectRatioFrameLayout
-import com.chosenplayer.tv.sources.SharedHttp
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import java.io.File
+import java.util.concurrent.TimeUnit
 
 data class MediaTrackOption(
     val groupIndex: Int,
@@ -46,20 +50,34 @@ data class PlayerUiState(
 
 @OptIn(UnstableApi::class)
 class ChosenExoPlayer(private val context: Context) {
-    private val httpFactory = OkHttpDataSource.Factory(SharedHttp.client)
-        .setUserAgent("ChosenPlayer/1.1 (AndroidTV)")
+    // Dedicated HTTP/1.1 client for video streaming so EPG/IMDb calls never starve playback
+    private val streamHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .retryOnConnectionFailure(true)
+        .build()
 
-    // Wrap with DefaultDataSource.Factory so BOTH http(s):// AND local file:// recordings play cleanly!
+    private val httpFactory = OkHttpDataSource.Factory(streamHttpClient)
+        .setUserAgent("ChosenPlayer/1.2 (AndroidTV)")
+
     private val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
 
     private val extractorsFactory = DefaultExtractorsFactory()
         .setConstantBitrateSeekingEnabled(true)
 
-    val exoPlayer: ExoPlayer = ExoPlayer.Builder(context)
+    // Enable decoder fallback so Android TV boxes gracefully handle MKV / High-profile H264 / HEVC / AC3
+    private val renderersFactory = DefaultRenderersFactory(context)
+        .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+        .setEnableDecoderFallback(true)
+
+    val exoPlayer: ExoPlayer = ExoPlayer.Builder(context, renderersFactory)
         .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory))
         .setLoadControl(
             DefaultLoadControl.Builder()
-                .setBufferDurationsMs(15_000, 45_000, 1_500, 3_000)
+                .setBufferDurationsMs(12_000, 40_000, 1_500, 3_000)
                 .build()
         )
         .build()
@@ -75,15 +93,23 @@ class ChosenExoPlayer(private val context: Context) {
     init {
         exoPlayer.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
+                val dur = readSafeDurationMs()
                 _state.value = _state.value.copy(
                     isBuffering = playbackState == Player.STATE_BUFFERING,
                     isPlaying = exoPlayer.isPlaying,
-                    durationMs = exoPlayer.duration.coerceAtLeast(0L)
+                    durationMs = dur
                 )
             }
 
+            override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+                val dur = readSafeDurationMs()
+                if (dur > 0L && dur != _state.value.durationMs) {
+                    _state.value = _state.value.copy(durationMs = dur)
+                }
+            }
+
             override fun onIsPlayingChanged(isPlaying: Boolean) {
-                _state.value = _state.value.copy(isPlaying = isPlaying)
+                _state.value = _state.value.copy(isPlaying = isPlaying, durationMs = readSafeDurationMs())
             }
 
             override fun onTracksChanged(tracks: Tracks) {
@@ -100,6 +126,11 @@ class ChosenExoPlayer(private val context: Context) {
                 )
             }
         })
+    }
+
+    private fun readSafeDurationMs(): Long {
+        val raw = exoPlayer.duration
+        return if (raw != C.TIME_UNSET && raw > 0L) raw else 0L
     }
 
     fun playStream(
@@ -134,8 +165,9 @@ class ChosenExoPlayer(private val context: Context) {
         val reqHeaders = HashMap<String, String>()
         headers.forEach { (k, v) -> if (v.isNotBlank()) reqHeaders[k] = v }
         if (!reqHeaders.containsKey("User-Agent")) {
-            reqHeaders["User-Agent"] = "ChosenPlayer/1.1 (AndroidTV)"
+            reqHeaders["User-Agent"] = "ChosenPlayer/1.2 (AndroidTV)"
         }
+        reqHeaders["Accept"] = "*/*"
         httpFactory.setDefaultRequestProperties(reqHeaders)
 
         val itemBuilder = MediaItem.Builder().setUri(Uri.parse(cleanUrl))
@@ -159,9 +191,11 @@ class ChosenExoPlayer(private val context: Context) {
             isLive = isLive,
             isBuffering = true,
             errorMessage = null,
-            positionMs = startPositionMs
+            positionMs = startPositionMs,
+            durationMs = 0L
         )
 
+        exoPlayer.stop()
         exoPlayer.setMediaItem(itemBuilder.build(), startPositionMs)
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
@@ -198,9 +232,17 @@ class ChosenExoPlayer(private val context: Context) {
     }
 
     fun seekBy(deltaMs: Long) {
-        val dur = exoPlayer.duration
+        val dur = readSafeDurationMs()
+        val cur = exoPlayer.currentPosition.coerceAtLeast(0L)
+        val target = if (dur > 0L) (cur + deltaMs).coerceIn(0L, dur) else (cur + deltaMs).coerceAtLeast(0L)
+        exoPlayer.seekTo(target)
+        pollProgress()
+    }
+
+    fun seekToFraction(fraction: Float) {
+        val dur = readSafeDurationMs()
         if (dur <= 0L) return
-        val target = (exoPlayer.currentPosition + deltaMs).coerceIn(0L, dur)
+        val target = (dur * fraction.coerceIn(0f, 1f)).toLong()
         exoPlayer.seekTo(target)
         pollProgress()
     }
@@ -237,7 +279,7 @@ class ChosenExoPlayer(private val context: Context) {
 
     fun pollProgress() {
         val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
-        val dur = exoPlayer.duration.coerceAtLeast(0L)
+        val dur = readSafeDurationMs()
         if (pos != _state.value.positionMs || dur != _state.value.durationMs) {
             _state.value = _state.value.copy(positionMs = pos, durationMs = dur)
         }

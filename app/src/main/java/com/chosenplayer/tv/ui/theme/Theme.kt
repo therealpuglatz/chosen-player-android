@@ -5,27 +5,28 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 
-val NavyDeep = Color(0xFF0E1626)
-val NavyMain = Color(0xFF131E33)
-val NavyPanel = Color(0xFF1A2842)
-val NavySurface = Color(0xFF233554)
-val NavyCardIdle = Color(0xFF1D2C47)
-val NavyBorder = Color(0xFF425A80)
+// Lighter, neutral-cool Slate-Teal palette (pleasant on TV eyes, zero dark purple cast)
+val NavyDeep = Color(0xFF1E2D38)
+val NavyMain = Color(0xFF273947)
+val NavyPanel = Color(0xFF314657)
+val NavySurface = Color(0xFF3B5468)
+val NavyCardIdle = Color(0xFF364D60)
+val NavyBorder = Color(0xFF5D7B94)
 
-val RoyalGold = Color(0xFFF0C45E)
-val RoyalGoldLight = Color(0xFFFCE39D)
-val RoyalGoldDark = Color(0xFFC6993B)
+val RoyalGold = Color(0xFFF6CE6E)
+val RoyalGoldLight = Color(0xFFFEE8A6)
+val RoyalGoldDark = Color(0xFFD4A742)
 
-val TurqAccent = Color(0xFF14A8A3)
-val TurqBright = Color(0xFF5EEAD4)
+val TurqAccent = Color(0xFF17A59D)
+val TurqBright = Color(0xFF67F3DF)
 val SportsOrange = Color(0xFFF59E0B)
 val DangerRed = Color(0xFFEF4444)
 
-val TextPrimary = Color(0xFFF8FAFC)
-val TextSecondary = Color(0xFFDCE6F4)
-val TextMuted = Color(0xFFBAC8DC)
+val TextPrimary = Color(0xFFFFFFFF)
+val TextSecondary = Color(0xFFEDF4FA)
+val TextMuted = Color(0xFFC8DAE8)
 
-private val ChosenDarkColors = darkColorScheme(
+private val ChosenSlateColors = darkColorScheme(
     primary = RoyalGold,
     onPrimary = NavyDeep,
     secondary = TurqAccent,
@@ -43,7 +44,7 @@ private val ChosenDarkColors = darkColorScheme(
 @Composable
 fun ChosenPlayerTheme(content: @Composable () -> Unit) {
     MaterialTheme(
-        colorScheme = ChosenDarkColors,
+        colorScheme = ChosenSlateColors,
         content = content
     )
 }

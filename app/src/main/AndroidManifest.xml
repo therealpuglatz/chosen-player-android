@@ -20,6 +20,7 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.ChosenPlayer"
+        android:largeHeap="true"
         android:usesCleartextTraffic="true">
 
         <activity

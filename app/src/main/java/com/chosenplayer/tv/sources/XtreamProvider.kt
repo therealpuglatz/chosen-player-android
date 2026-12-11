@@ -1,13 +1,16 @@
 package com.chosenplayer.tv.sources
 
+import android.net.Uri
 import android.util.Base64
+import android.util.JsonReader
+import android.util.JsonToken
 import com.chosenplayer.tv.epg.ChannelNormalizer
 import com.chosenplayer.tv.model.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Request
-import org.json.JSONArray
 import org.json.JSONObject
+import java.io.InputStreamReader
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -17,8 +20,8 @@ import java.util.TimeZone
 class XtreamProvider(
     private val serverId: String,
     rawUrl: String,
-    private val username: String,
-    private val password: String
+    rawUsername: String,
+    rawPassword: String
 ) : SourceProvider {
 
     override val type: SourceType = SourceType.XTREAM
@@ -26,6 +29,8 @@ class XtreamProvider(
         private set
 
     private val baseUrl: String
+    private val username: String
+    private val password: String
     override val providerEpgUrls: List<String>
 
     private val liveCatMap = LinkedHashMap<String, String>()
@@ -37,12 +42,31 @@ class XtreamProvider(
     @Volatile private var cachedSeries: List<SeriesItem>? = null
 
     init {
-        val clean = rawUrl.trim().trimEnd('/')
-        baseUrl = if (clean.endsWith("/player_api.php", ignoreCase = true)) {
-            clean.substring(0, clean.length - "/player_api.php".length)
-        } else {
-            clean
+        var uTrim = rawUrl.trim().replace("\n", "").replace("\r", "")
+        if (uTrim.isNotEmpty() && !uTrim.startsWith("http://", true) && !uTrim.startsWith("https://", true)) {
+            uTrim = "http://$uTrim"
         }
+        var parsedUser = rawUsername.trim()
+        var parsedPass = rawPassword.trim()
+
+        // If user pasted a full get.php or player_api.php link with query params, extract base + credentials safely
+        val parsedUri = runCatching { Uri.parse(uTrim) }.getOrNull()
+        if (parsedUri != null && !parsedUri.scheme.isNullOrBlank() && !parsedUri.authority.isNullOrBlank()) {
+            if (parsedUser.isEmpty()) parsedUri.getQueryParameter("username")?.let { parsedUser = it.trim() }
+            if (parsedPass.isEmpty()) parsedUri.getQueryParameter("password")?.let { parsedPass = it.trim() }
+            var path = (parsedUri.path ?: "").trimEnd('/')
+            for (suffix in listOf("/player_api.php", "/get.php", "/xmltv.php")) {
+                if (path.endsWith(suffix, ignoreCase = true)) {
+                    path = path.substring(0, path.length - suffix.length)
+                }
+            }
+            baseUrl = "${parsedUri.scheme}://${parsedUri.authority}$path".trimEnd('/')
+        } else {
+            baseUrl = uTrim.trimEnd('/')
+        }
+
+        username = parsedUser
+        password = parsedPass
         val uEnc = URLEncoder.encode(username, "UTF-8")
         val pEnc = URLEncoder.encode(password, "UTF-8")
         providerEpgUrls = listOf("$baseUrl/xmltv.php?username=$uEnc&password=$pEnc")
@@ -55,10 +79,51 @@ class XtreamProvider(
         return "$baseUrl/player_api.php?username=$uEnc&password=$pEnc$actPart$extra"
     }
 
+    private fun nextStringSafe(reader: JsonReader): String {
+        return when (reader.peek()) {
+            JsonToken.NULL -> { reader.nextNull(); "" }
+            JsonToken.STRING -> reader.nextString()
+            JsonToken.NUMBER -> reader.nextString()
+            JsonToken.BOOLEAN -> reader.nextBoolean().toString()
+            else -> { reader.skipValue(); "" }
+        }
+    }
+
+    private suspend fun <T> streamJsonArray(url: String, parseItem: (JsonReader) -> T?): List<T> =
+        withContext(Dispatchers.IO) {
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", "ChosenPlayer/1.2 (AndroidTV)")
+                .build()
+            SharedHttp.client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
+                val body = resp.body ?: return@use emptyList()
+                val reader = JsonReader(InputStreamReader(body.byteStream(), Charsets.UTF_8))
+                reader.isLenient = true
+                val out = ArrayList<T>()
+                try {
+                    if (reader.peek() != JsonToken.BEGIN_ARRAY) return@use emptyList()
+                    reader.beginArray()
+                    while (reader.hasNext()) {
+                        if (reader.peek() == JsonToken.BEGIN_OBJECT) {
+                            parseItem(reader)?.let { out.add(it) }
+                        } else {
+                            reader.skipValue()
+                        }
+                    }
+                    reader.endArray()
+                } catch (_: Exception) {
+                } finally {
+                    runCatching { reader.close() }
+                }
+                out
+            }
+        }
+
     private suspend fun getText(url: String): String = withContext(Dispatchers.IO) {
         val req = Request.Builder()
             .url(url)
-            .header("User-Agent", "ChosenPlayer/1.1 (AndroidTV)")
+            .header("User-Agent", "ChosenPlayer/1.2 (AndroidTV)")
             .build()
         SharedHttp.client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
@@ -67,8 +132,16 @@ class XtreamProvider(
     }
 
     override suspend fun connect(onProgress: (String) -> Unit) {
+        if (baseUrl.isBlank() || (!baseUrl.startsWith("http://", true) && !baseUrl.startsWith("https://", true))) {
+            throw IllegalArgumentException("Invalid Xtream server URL")
+        }
+        if (username.isBlank() || password.isBlank()) {
+            throw IllegalArgumentException("Username and password are required")
+        }
+
         onProgress("Authenticating Xtream...")
-        val body = getText(apiUrl(null))
+        val body = getText(apiUrl(null)).trim()
+        if (!body.startsWith("{")) throw IllegalStateException("Server did not return valid Xtream JSON")
         val root = JSONObject(body)
         val userInfo = root.optJSONObject("user_info")
             ?: throw IllegalStateException("Xtream authentication failed")
@@ -95,19 +168,24 @@ class XtreamProvider(
             "series" -> "get_series_categories"
             else -> "get_live_categories"
         }
-        val raw = getText(apiUrl(action)).trim()
-        if (!raw.startsWith("[")) return emptyList()
-        val arr = JSONArray(raw)
-        val list = ArrayList<CategoryInfo>(arr.length())
         val map = LinkedHashMap<String, String>()
-        for (i in 0 until arr.length()) {
-            val o = arr.optJSONObject(i) ?: continue
-            val id = o.optString("category_id", "").trim()
-            val name = o.optString("category_name", "").trim()
-            if (id.isNotEmpty()) {
-                list.add(CategoryInfo(id = id, name = name.ifEmpty { "Category $id" }, mediaType = mediaType))
-                map[id] = name
+        val list = streamJsonArray(apiUrl(action)) { r ->
+            var id = ""
+            var name = ""
+            r.beginObject()
+            while (r.hasNext()) {
+                when (r.nextName()) {
+                    "category_id" -> id = nextStringSafe(r).trim()
+                    "category_name" -> name = nextStringSafe(r).trim()
+                    else -> r.skipValue()
+                }
             }
+            r.endObject()
+            if (id.isNotEmpty()) {
+                val finalName = name.ifEmpty { "Category $id" }
+                map[id] = finalName
+                CategoryInfo(id = id, name = finalName, mediaType = mediaType)
+            } else null
         }
         when (mediaType) {
             "vod" -> { vodCatMap.clear(); vodCatMap.putAll(map) }
@@ -118,41 +196,50 @@ class XtreamProvider(
     }
 
     private suspend fun loadAllLiveStreams(): List<ChannelItem> {
-        val raw = getText(apiUrl("get_live_streams")).trim()
-        if (!raw.startsWith("[")) return emptyList()
-        val arr = JSONArray(raw)
-        val list = ArrayList<ChannelItem>(arr.length())
-        for (i in 0 until arr.length()) {
-            val o = arr.optJSONObject(i) ?: continue
-            val id = o.optString("stream_id", "").trim()
-            if (id.isEmpty()) continue
-            val name = o.optString("name", "Channel $id").trim()
-            val catId = o.optString("category_id", "")
+        val uEnc = URLEncoder.encode(username, "UTF-8")
+        val pEnc = URLEncoder.encode(password, "UTF-8")
+        return streamJsonArray(apiUrl("get_live_streams")) { r ->
+            var id = ""
+            var name = ""
+            var catId = ""
+            var epgId = ""
+            var logo = ""
+            var tvArchive = 0
+            var archiveDays = 0
+            r.beginObject()
+            while (r.hasNext()) {
+                when (r.nextName()) {
+                    "stream_id" -> id = nextStringSafe(r).trim()
+                    "name" -> name = nextStringSafe(r).trim()
+                    "category_id" -> catId = nextStringSafe(r).trim()
+                    "epg_channel_id" -> epgId = nextStringSafe(r).trim()
+                    "stream_icon" -> logo = nextStringSafe(r).trim()
+                    "tv_archive" -> tvArchive = nextStringSafe(r).toIntOrNull() ?: 0
+                    "tv_archive_duration" -> archiveDays = nextStringSafe(r).toIntOrNull() ?: 0
+                    else -> r.skipValue()
+                }
+            }
+            r.endObject()
+            if (id.isEmpty()) return@streamJsonArray null
+            val finalName = name.ifBlank { "Channel $id" }
             val catName = liveCatMap[catId] ?: ""
-            val epgId = o.optString("epg_channel_id", "")
-            val logo = o.optString("stream_icon", "")
-            val hasArchive = o.optInt("tv_archive", 0) == 1 || o.optInt("tv_archive_duration", 0) > 0
-            val archiveDays = o.optInt("tv_archive_duration", 0)
-            val streamUrl = "$baseUrl/live/${URLEncoder.encode(username, "UTF-8")}/${URLEncoder.encode(password, "UTF-8")}/$id.ts"
-            list.add(
-                ChannelItem(
-                    serverId = serverId,
-                    id = id,
-                    name = name,
-                    categoryId = catId,
-                    categoryName = catName,
-                    logoUrl = logo,
-                    streamUrl = streamUrl,
-                    tvgId = epgId,
-                    tvgName = name,
-                    countryHint = ChannelNormalizer.detectCountry(name, catName, epgId),
-                    isSports = ChannelNormalizer.isSportsChannel(name, catName),
-                    hasArchive = hasArchive,
-                    archiveHours = if (hasArchive) (if (archiveDays > 0) archiveDays * 24 else 72) else 0
-                )
+            val hasArchive = tvArchive == 1 || archiveDays > 0
+            ChannelItem(
+                serverId = serverId,
+                id = id,
+                name = finalName,
+                categoryId = catId,
+                categoryName = catName,
+                logoUrl = logo,
+                streamUrl = "$baseUrl/live/$uEnc/$pEnc/$id.ts",
+                tvgId = epgId,
+                tvgName = finalName,
+                countryHint = ChannelNormalizer.detectCountry(finalName, catName, epgId),
+                isSports = ChannelNormalizer.isSportsChannel(finalName, catName),
+                hasArchive = hasArchive,
+                archiveHours = if (hasArchive) (if (archiveDays > 0) archiveDays * 24 else 72) else 0
             )
         }
-        return list
     }
 
     override suspend fun getLiveChannels(categoryId: String): List<ChannelItem> {
@@ -164,36 +251,45 @@ class XtreamProvider(
     private suspend fun ensureVodCache(): List<VodItem> {
         cachedVod?.let { return it }
         if (vodCatMap.isEmpty()) runCatching { getCategories("vod") }
-        val raw = getText(apiUrl("get_vod_streams")).trim()
-        if (!raw.startsWith("[")) return emptyList()
-        val arr = JSONArray(raw)
-        val list = ArrayList<VodItem>(arr.length())
-        for (i in 0 until arr.length()) {
-            val o = arr.optJSONObject(i) ?: continue
-            val id = o.optString("stream_id", "").trim()
-            if (id.isEmpty()) continue
-            val name = SharedHttp.pickCleanTitle(
-                o.optString("name", ""),
-                o.optString("o_name", ""),
-                o.optString("title", ""),
-                fallback = "Movie #$id"
-            )
-            val catId = o.optString("category_id", "")
-            val ext = o.optString("container_extension", "mp4").trim().trimStart('.').ifBlank { "mp4" }
-            val streamUrl = "$baseUrl/movie/${URLEncoder.encode(username, "UTF-8")}/${URLEncoder.encode(password, "UTF-8")}/$id.$ext"
-            list.add(
-                VodItem(
-                    serverId = serverId,
-                    id = id,
-                    name = name,
-                    originalName = SharedHttp.pickCleanTitle(o.optString("o_name", ""), o.optString("title", ""), fallback = name),
-                    categoryId = catId,
-                    categoryName = vodCatMap[catId] ?: "",
-                    posterUrl = o.optString("stream_icon", ""),
-                    rating = o.optString("rating", ""),
-                    streamUrl = streamUrl,
-                    containerExtension = ext
-                )
+        val uEnc = URLEncoder.encode(username, "UTF-8")
+        val pEnc = URLEncoder.encode(password, "UTF-8")
+        val list = streamJsonArray(apiUrl("get_vod_streams")) { r ->
+            var id = ""
+            var name = ""
+            var oName = ""
+            var title = ""
+            var catId = ""
+            var ext = "mp4"
+            var poster = ""
+            var rating = ""
+            r.beginObject()
+            while (r.hasNext()) {
+                when (r.nextName()) {
+                    "stream_id" -> id = nextStringSafe(r).trim()
+                    "name" -> name = nextStringSafe(r).trim()
+                    "o_name" -> oName = nextStringSafe(r).trim()
+                    "title" -> title = nextStringSafe(r).trim()
+                    "category_id" -> catId = nextStringSafe(r).trim()
+                    "container_extension" -> ext = nextStringSafe(r).trim().trimStart('.').ifBlank { "mp4" }
+                    "stream_icon" -> poster = nextStringSafe(r).trim()
+                    "rating" -> rating = nextStringSafe(r).trim()
+                    else -> r.skipValue()
+                }
+            }
+            r.endObject()
+            if (id.isEmpty()) return@streamJsonArray null
+            val displayName = SharedHttp.pickCleanTitle(name, oName, title, fallback = "Movie #$id")
+            VodItem(
+                serverId = serverId,
+                id = id,
+                name = displayName,
+                originalName = SharedHttp.pickCleanTitle(oName, title, fallback = displayName),
+                categoryId = catId,
+                categoryName = vodCatMap[catId] ?: "",
+                posterUrl = poster,
+                rating = rating,
+                streamUrl = "$baseUrl/movie/$uEnc/$pEnc/$id.$ext",
+                containerExtension = ext
             )
         }
         cachedVod = list
@@ -203,34 +299,45 @@ class XtreamProvider(
     private suspend fun ensureSeriesCache(): List<SeriesItem> {
         cachedSeries?.let { return it }
         if (seriesCatMap.isEmpty()) runCatching { getCategories("series") }
-        val raw = getText(apiUrl("get_series")).trim()
-        if (!raw.startsWith("[")) return emptyList()
-        val arr = JSONArray(raw)
-        val list = ArrayList<SeriesItem>(arr.length())
-        for (i in 0 until arr.length()) {
-            val o = arr.optJSONObject(i) ?: continue
-            val id = o.optString("series_id", "").trim()
-            if (id.isEmpty()) continue
-            val name = SharedHttp.pickCleanTitle(
-                o.optString("name", ""),
-                o.optString("o_name", ""),
-                o.optString("title", ""),
-                fallback = "Series #$id"
-            )
-            val catId = o.optString("category_id", "")
-            list.add(
-                SeriesItem(
-                    serverId = serverId,
-                    id = id,
-                    name = name,
-                    originalName = SharedHttp.pickCleanTitle(o.optString("o_name", ""), o.optString("title", ""), fallback = name),
-                    categoryId = catId,
-                    categoryName = seriesCatMap[catId] ?: "",
-                    posterUrl = o.optString("cover", ""),
-                    year = o.optString("releaseDate", "").take(4),
-                    rating = o.optString("rating", ""),
-                    description = o.optString("plot", "")
-                )
+        val list = streamJsonArray(apiUrl("get_series")) { r ->
+            var id = ""
+            var name = ""
+            var oName = ""
+            var title = ""
+            var catId = ""
+            var cover = ""
+            var year = ""
+            var rating = ""
+            var plot = ""
+            r.beginObject()
+            while (r.hasNext()) {
+                when (r.nextName()) {
+                    "series_id" -> id = nextStringSafe(r).trim()
+                    "name" -> name = nextStringSafe(r).trim()
+                    "o_name" -> oName = nextStringSafe(r).trim()
+                    "title" -> title = nextStringSafe(r).trim()
+                    "category_id" -> catId = nextStringSafe(r).trim()
+                    "cover" -> cover = nextStringSafe(r).trim()
+                    "releaseDate" -> year = nextStringSafe(r).trim().take(4)
+                    "rating" -> rating = nextStringSafe(r).trim()
+                    "plot" -> plot = nextStringSafe(r).trim()
+                    else -> r.skipValue()
+                }
+            }
+            r.endObject()
+            if (id.isEmpty()) return@streamJsonArray null
+            val displayName = SharedHttp.pickCleanTitle(name, oName, title, fallback = "Series #$id")
+            SeriesItem(
+                serverId = serverId,
+                id = id,
+                name = displayName,
+                originalName = SharedHttp.pickCleanTitle(oName, title, fallback = displayName),
+                categoryId = catId,
+                categoryName = seriesCatMap[catId] ?: "",
+                posterUrl = cover,
+                year = year,
+                rating = rating,
+                description = plot
             )
         }
         cachedSeries = list
@@ -302,6 +409,8 @@ class XtreamProvider(
         val obj = getSeriesInfoJson(series.id)
         val epsObj = obj.optJSONObject("episodes") ?: return emptyList()
         val arr = epsObj.optJSONArray(season.id) ?: return emptyList()
+        val uEnc = URLEncoder.encode(username, "UTF-8")
+        val pEnc = URLEncoder.encode(password, "UTF-8")
         val list = ArrayList<EpisodeItem>(arr.length())
         for (i in 0 until arr.length()) {
             val e = arr.optJSONObject(i) ?: continue
@@ -310,7 +419,7 @@ class XtreamProvider(
             val epNum = e.optInt("episode_num", i + 1)
             val title = e.optString("title", "Episode $epNum").trim()
             val ext = e.optString("container_extension", "mp4").trim().trimStart('.').ifBlank { "mp4" }
-            val url = "$baseUrl/series/${URLEncoder.encode(username, "UTF-8")}/${URLEncoder.encode(password, "UTF-8")}/$epId.$ext"
+            val url = "$baseUrl/series/$uEnc/$pEnc/$epId.$ext"
             list.add(
                 EpisodeItem(
                     serverId = serverId,

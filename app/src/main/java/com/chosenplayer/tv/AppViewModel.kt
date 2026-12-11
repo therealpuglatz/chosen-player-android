@@ -55,8 +55,10 @@ data class AppUiState(
     val selectedCategoryId: String = "*",
     val liveSearchQuery: String = "",
     val selectedChannel: ChannelItem? = null,
+    val previewingChannelKey: String? = null,
     val favorites: Set<String> = emptySet(),
     val isFullscreen: Boolean = false,
+    val fullscreenExitNonce: Int = 0,
     val autoConnectingOnStartup: Boolean = false,
     // Channel long-press context menu
     val contextMenuChannel: ChannelItem? = null,
@@ -71,6 +73,7 @@ data class AppUiState(
     val vodSearchQuery: String = "",
     val vodLoading: Boolean = false,
     val selectedVod: VodItem? = null,
+    val vodDetailsItem: VodItem? = null,
     val seriesItems: List<SeriesItem> = emptyList(),
     val seriesCategoryId: String = "*",
     val seriesSearchQuery: String = "",
@@ -119,31 +122,30 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         var settings = storage.loadSettings()
-        // Default to English ("en") unless user explicitly picked another language
         if (!settings.languageChosenByUser && settings.language != "en") {
             settings = settings.copy(language = "en")
             storage.saveSettings(settings)
         }
         val savedServers = storage.loadServers()
         val favs = storage.loadFavorites()
-        val startupServerId = settings.lastServerId.takeIf { id -> savedServers.any { it.id == id } }
-            ?: savedServers.firstOrNull()?.id
+
+        // Respect Disconnect! Only auto-connect if lastServerId is non-blank AND still exists
+        val startupServerId = settings.lastServerId
+            .takeIf { it.isNotBlank() && savedServers.any { s -> s.id == it } }
 
         _ui.value = _ui.value.copy(
             language = settings.language,
             favorites = favs,
             servers = savedServers.map { RuntimeServerState(profile = it, statusText = "Offline") },
-            activeServerId = startupServerId,
-            section = if (savedServers.isEmpty()) MainSection.SERVERS else MainSection.LIVE_TV,
+            activeServerId = startupServerId ?: savedServers.firstOrNull()?.id,
+            section = if (startupServerId == null) MainSection.SERVERS else MainSection.LIVE_TV,
             autoConnectingOnStartup = startupServerId != null
         )
 
-        // Auto-reconnect to last server & auto-play last watched channel on app launch!
         if (startupServerId != null) {
             connectServer(startupServerId, autoOpenLastChannel = true)
         }
 
-        // Poll player progress every second
         viewModelScope.launch {
             while (true) {
                 delay(1000)
@@ -151,7 +153,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
 
-        // Background EPG sync + silent APK update check
         viewModelScope.launch {
             delay(1500)
             if (settings.autoSyncEpg) syncEpg(false)
@@ -181,7 +182,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun setFullscreen(fs: Boolean) {
-        _ui.value = _ui.value.copy(isFullscreen = fs)
+        val exiting = !fs && _ui.value.isFullscreen
+        _ui.value = _ui.value.copy(
+            isFullscreen = fs,
+            fullscreenExitNonce = if (exiting) _ui.value.fullscreenExitNonce + 1 else _ui.value.fullscreenExitNonce
+        )
     }
 
     // ==================== SERVERS ====================
@@ -208,41 +213,57 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         macPlain: String,
         customEpgUrl: String
     ) {
-        val current = _ui.value.servers.map { it.profile }.toMutableList()
-        val prev = existingId?.let { id -> current.firstOrNull { it.id == id } }
-        val profile = ServerProfile(
-            id = prev?.id ?: ServerProfile().id,
-            name = name.trim().ifEmpty { "My IPTV" },
-            type = type,
-            url = url.trim(),
-            username = username.trim(),
-            protectedMac = if (macPlain.isNotBlank()) SecretStore.protect(macPlain.trim()) else (prev?.protectedMac ?: ""),
-            protectedPassword = if (passwordPlain.isNotBlank()) SecretStore.protect(passwordPlain.trim()) else (prev?.protectedPassword ?: ""),
-            customEpgUrl = customEpgUrl.trim(),
-            epgOffsetMinutes = prev?.epgOffsetMinutes ?: 0
-        )
-        val idx = current.indexOfFirst { it.id == profile.id }
-        if (idx >= 0) current[idx] = profile else current.add(profile)
-        storage.saveServers(current)
+        try {
+            var cleanUrl = url.trim().replace("\n", "").replace("\r", "")
+            if (cleanUrl.isNotEmpty() && !cleanUrl.startsWith("http://", true) && !cleanUrl.startsWith("https://", true)) {
+                cleanUrl = "http://$cleanUrl"
+            }
 
-        val updatedStates = _ui.value.servers.toMutableList()
-        val sIdx = updatedStates.indexOfFirst { it.profile.id == profile.id }
-        if (sIdx >= 0) updatedStates[sIdx] = updatedStates[sIdx].copy(profile = profile)
-        else updatedStates.add(RuntimeServerState(profile = profile, statusText = "Offline"))
+            val current = _ui.value.servers.map { it.profile }.toMutableList()
+            val prev = existingId?.let { id -> current.firstOrNull { it.id == id } }
+            val profile = ServerProfile(
+                id = prev?.id ?: ServerProfile().id,
+                name = name.trim().ifEmpty { "My IPTV" },
+                type = type,
+                url = cleanUrl,
+                username = username.trim(),
+                protectedMac = if (macPlain.isNotBlank()) SecretStore.protect(macPlain.trim()) else (prev?.protectedMac ?: ""),
+                protectedPassword = if (passwordPlain.isNotBlank()) SecretStore.protect(passwordPlain.trim()) else (prev?.protectedPassword ?: ""),
+                customEpgUrl = customEpgUrl.trim(),
+                epgOffsetMinutes = prev?.epgOffsetMinutes ?: 0
+            )
+            val idx = current.indexOfFirst { it.id == profile.id }
+            if (idx >= 0) current[idx] = profile else current.add(profile)
+            storage.saveServers(current)
 
-        _ui.value = _ui.value.copy(
-            servers = updatedStates,
-            activeServerId = profile.id,
-            showServerDialog = false,
-            editingServer = null
-        )
-        connectServer(profile.id, autoOpenLastChannel = true)
+            val updatedStates = _ui.value.servers.toMutableList()
+            val sIdx = updatedStates.indexOfFirst { it.profile.id == profile.id }
+            if (sIdx >= 0) updatedStates[sIdx] = updatedStates[sIdx].copy(profile = profile)
+            else updatedStates.add(RuntimeServerState(profile = profile, statusText = "Offline"))
+
+            _ui.value = _ui.value.copy(
+                servers = updatedStates,
+                activeServerId = profile.id,
+                showServerDialog = false,
+                editingServer = null
+            )
+            connectServer(profile.id, autoOpenLastChannel = true)
+        } catch (t: Throwable) {
+            _ui.value = _ui.value.copy(
+                showServerDialog = false,
+                statusBanner = "Save server error: ${t.message ?: t.javaClass.simpleName}"
+            )
+        }
     }
 
     fun deleteServer(serverId: String) {
         providers.remove(serverId)
         val remaining = _ui.value.servers.filterNot { it.profile.id == serverId }
         storage.saveServers(remaining.map { it.profile })
+        val cur = storage.loadSettings()
+        if (cur.lastServerId == serverId) {
+            storage.saveSettings(cur.copy(lastServerId = ""))
+        }
         _ui.value = _ui.value.copy(
             servers = remaining,
             activeServerId = if (_ui.value.activeServerId == serverId) remaining.firstOrNull()?.profile?.id else _ui.value.activeServerId
@@ -251,6 +272,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun disconnectServer(serverId: String) {
         providers.remove(serverId)
+        if (_ui.value.selectedChannel?.serverId == serverId) {
+            player.stop()
+        }
         updateServerState(serverId) {
             it.copy(
                 connected = false,
@@ -262,6 +286,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 seriesCategories = emptyList()
             )
         }
+
+        // Clear lastServerId so restarting the app waits on the Servers screen instead of reconnecting!
+        val curSettings = storage.loadSettings()
+        val anotherOnline = _ui.value.servers.firstOrNull { it.connected && it.profile.id != serverId }?.profile?.id ?: ""
+        if (curSettings.lastServerId == serverId || anotherOnline.isEmpty()) {
+            storage.saveSettings(curSettings.copy(lastServerId = anotherOnline))
+        }
+
+        _ui.value = _ui.value.copy(
+            previewingChannelKey = if (_ui.value.selectedChannel?.serverId == serverId) null else _ui.value.previewingChannelKey,
+            selectedChannel = if (_ui.value.selectedChannel?.serverId == serverId) null else _ui.value.selectedChannel,
+            vodItems = if (_ui.value.activeServerId == serverId) emptyList() else _ui.value.vodItems,
+            seriesItems = if (_ui.value.activeServerId == serverId) emptyList() else _ui.value.seriesItems,
+            statusBanner = "Disconnected"
+        )
     }
 
     fun connectAllServers() {
@@ -311,7 +350,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
 
-                // Persist last connected server
                 val curSettings = storage.loadSettings()
                 storage.saveSettings(curSettings.copy(lastServerId = serverId))
 
@@ -325,6 +363,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     activeServerId = serverId,
                     selectedCategoryId = savedCatId,
                     selectedChannel = lastCh ?: liveChs.firstOrNull(),
+                    vodItems = emptyList(),
+                    seriesItems = emptyList(),
                     autoConnectingOnStartup = false,
                     statusBanner = "${p.name}: ${liveChs.size} channels loaded"
                 )
@@ -332,22 +372,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (autoOpenLastChannel && liveChs.isNotEmpty()) {
                     _ui.value = _ui.value.copy(section = MainSection.LIVE_TV)
                     if (lastCh != null) {
-                        // Immediately launch the last watched channel in fullscreen!
                         playChannel(lastCh, goFullscreen = true)
                     } else {
-                        // First time on this server: go directly into Live TV & preview first channel
                         val firstCh = liveChs.first()
                         selectChannel(firstCh)
                         playChannel(firstCh, goFullscreen = false)
                     }
                 }
-            } catch (e: Exception) {
+            } catch (t: Throwable) {
                 updateServerState(serverId) {
-                    it.copy(connected = false, busy = false, statusText = "Error: ${e.message ?: "Failed"}")
+                    it.copy(connected = false, busy = false, statusText = "Error: ${t.message ?: t.javaClass.simpleName}")
                 }
                 _ui.value = _ui.value.copy(
                     autoConnectingOnStartup = false,
-                    statusBanner = "${p.name}: ${e.message ?: "Connection failed"}"
+                    statusBanner = "${p.name}: ${t.message ?: "Connection failed"}"
                 )
             }
         }
@@ -358,11 +396,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _ui.value = _ui.value.copy(servers = list)
     }
 
-    // ==================== LIVE TV, FOCUS EPG & GLOBAL SEARCH ====================
+    // ==================== LIVE TV, 2-CLICK PREVIEW/FULLSCREEN & FOCUS EPG ====================
 
     fun selectActiveServer(serverId: String) {
         val savedCat = storage.loadSettings().lastCategoryByServer[serverId] ?: "*"
-        _ui.value = _ui.value.copy(activeServerId = serverId, selectedCategoryId = savedCat)
+        _ui.value = _ui.value.copy(activeServerId = serverId, selectedCategoryId = savedCat, vodItems = emptyList(), seriesItems = emptyList())
     }
 
     fun selectCategory(catId: String) {
@@ -445,11 +483,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         onChannelFocused(channel)
     }
 
+    // 1st click plays in small preview; 2nd click on the already-previewing channel opens Fullscreen!
+    fun onChannelClickedInLiveList(channel: ChannelItem, isCompactPhone: Boolean) {
+        if (isCompactPhone) {
+            playChannel(channel, goFullscreen = true)
+            return
+        }
+        if (_ui.value.previewingChannelKey == channel.uniqueKey) {
+            setFullscreen(true)
+        } else {
+            playChannel(channel, goFullscreen = false)
+        }
+    }
+
     fun playChannel(channel: ChannelItem, goFullscreen: Boolean = true) {
         val prov = providers[channel.serverId] ?: return
-        _ui.value = _ui.value.copy(selectedChannel = channel, isFullscreen = goFullscreen)
+        _ui.value = _ui.value.copy(
+            selectedChannel = channel,
+            previewingChannelKey = channel.uniqueKey,
+            isFullscreen = goFullscreen
+        )
 
-        // Remember last server, category, and channel for instant resume next time
         val curSettings = storage.loadSettings()
         val chMap = curSettings.lastChannelByServer.toMutableMap().apply { put(channel.serverId, channel.id) }
         val catMap = curSettings.lastCategoryByServer.toMutableMap().apply {
@@ -479,7 +533,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     subtitle = nowProg?.title ?: channel.categoryName,
                     isLive = true
                 )
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 _ui.value = _ui.value.copy(statusBanner = "Play error: ${e.message}")
             }
         }
@@ -552,8 +606,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     subtitle = program.title,
                     isLive = false
                 )
-            } catch (e: Exception) {
-                _ui.value = _ui.value.copy(statusBanner = "Catchup error: ${e.message}")
+            } catch (e: Throwable) {
+                _ui.value = _ui.value.copy(isFullscreen = false, statusBanner = "Catchup error: ${e.message}")
             }
         }
     }
@@ -576,7 +630,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val (url, headers) = prov.resolveLiveUrl(channel)
                 recorder.startRecording(channel.uniqueKey, channel.name, url, headers)
                 _ui.value = _ui.value.copy(statusBanner = "● Recording: ${channel.name}")
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 _ui.value = _ui.value.copy(statusBanner = "Record error: ${e.message}")
             }
         }
@@ -657,6 +711,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun selectVod(item: VodItem) {
+        if (_ui.value.selectedVod?.uniqueKey == item.uniqueKey && _ui.value.selectedImdb != null) return
         _ui.value = _ui.value.copy(selectedVod = item, selectedImdb = null, imdbLoading = true)
         imdbJob?.cancel()
         imdbJob = viewModelScope.launch {
@@ -665,14 +720,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // Clicking a VOD movie opens the full IMDb Details modal (Play / Subtitles / Back) instead of playing right away!
+    fun openVodDetails(item: VodItem) {
+        _ui.value = _ui.value.copy(vodDetailsItem = item)
+        selectVod(item)
+    }
+
+    fun closeVodDetails() {
+        _ui.value = _ui.value.copy(vodDetailsItem = null)
+    }
+
     fun playVod(item: VodItem) {
         val prov = providers[item.serverId] ?: return
-        _ui.value = _ui.value.copy(selectedVod = item, isFullscreen = true, statusBanner = "Loading ${item.name}...")
+        _ui.value = _ui.value.copy(
+            selectedVod = item,
+            vodDetailsItem = null,
+            isFullscreen = true,
+            statusBanner = "Loading ${item.name}..."
+        )
         viewModelScope.launch {
             try {
                 val (url, headers) = prov.resolveVodUrl(item)
                 player.playStream(url, headers, item.name, item.categoryName, isLive = false)
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 _ui.value = _ui.value.copy(isFullscreen = false, statusBanner = "VOD error: ${e.message}")
             }
         }
@@ -737,7 +807,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     subtitle = ep.title,
                     isLive = false
                 )
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 _ui.value = _ui.value.copy(isFullscreen = false, statusBanner = "Episode error: ${e.message}")
             }
         }
@@ -780,7 +850,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     showSubtitlesDialog = false,
                     statusBanner = "Subtitle loaded: ${item.title}"
                 )
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 _ui.value = _ui.value.copy(subtitlesLoading = false, subtitleMessage = "Error: ${e.message}")
             }
         }
@@ -806,7 +876,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     updateChecking = false,
                     updateMessage = if (info.hasUpdate) "v${info.version}" else if (silent) "" else "Up to date (v${ApkUpdateService.CURRENT_VERSION})"
                 )
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 if (!silent) {
                     _ui.value = _ui.value.copy(updateChecking = false, updateMessage = "Check failed: ${e.message}")
                 }
@@ -825,7 +895,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 _ui.value = _ui.value.copy(updateDownloadPct = null, updateMessage = "Installing...")
                 ApkUpdateService.launchApkInstall(getApplication(), apkFile)
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 _ui.value = _ui.value.copy(updateDownloadPct = null, updateMessage = "Update failed: ${e.message}")
             }
         }
