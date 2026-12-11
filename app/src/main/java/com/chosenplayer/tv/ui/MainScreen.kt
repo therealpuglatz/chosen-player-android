@@ -24,7 +24,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -153,10 +152,9 @@ fun ChosenPlayerAppRoot(vm: AppViewModel) {
                     Modifier
                         .absoluteOffset { IntOffset(r.left.roundToInt(), r.top.roundToInt()) }
                         .size(r.width.toDp(), r.height.toDp())
-                        .clip(RoundedCornerShape(10.dp))
                 }
             }
-            else -> Modifier.size(1.dp).alpha(0f)
+            else -> Modifier.absoluteOffset(x = (-4000).dp, y = (-4000).dp).size(1.dp)
         }
 
         ExoPlayerSurface(

@@ -81,13 +81,15 @@ fun ExoPlayerSurface(
 
 @Composable
 private fun TvInteractiveSeekBar(
-    positionMs: Long,
-    durationMs: Long,
+    chosenPlayer: ChosenExoPlayer,
     lang: String,
     focusRequester: FocusRequester,
     onSeekDelta: (Long) -> Unit,
     onInteract: () -> Unit
 ) {
+    val prog by chosenPlayer.progress.collectAsState()
+    val positionMs = prog.positionMs
+    val durationMs = prog.durationMs
     var isFocused by remember { mutableStateOf(false) }
     val frac = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
     val stepMs = if (durationMs > 30 * 60_000L) 30_000L else 15_000L
@@ -411,8 +413,7 @@ fun FullscreenControlsOverlay(
 
                 if (!pState.isLive) {
                     TvInteractiveSeekBar(
-                        positionMs = pState.positionMs,
-                        durationMs = pState.durationMs,
+                        chosenPlayer = chosenPlayer,
                         lang = lang,
                         focusRequester = seekBarFocus,
                         onSeekDelta = { delta -> chosenPlayer.seekBy(delta) },

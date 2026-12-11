@@ -123,6 +123,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var imdbJob: Job? = null
     private var focusEpgJob: Job? = null
     private var seriesLoadJob: Job? = null
+    private var playbackJob: Job? = null
     private var activeLiveList: List<ChannelItem> = emptyList()
 
     init {
@@ -168,6 +169,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun setSection(sec: MainSection) {
+        // Release active Live TV connection when moving to VOD/Series/Recordings/Servers
+        // so single-connection Stalker/MAG portals immediately allow VOD playback!
+        if (sec != MainSection.LIVE_TV && !_ui.value.isFullscreen && _ui.value.previewingChannelKey != null) {
+            playbackJob?.cancel()
+            player.stop()
+            _ui.value = _ui.value.copy(previewingChannelKey = null)
+        }
         _ui.value = _ui.value.copy(section = sec)
         when (sec) {
             MainSection.LIVE_SPORTS -> refreshSportsGuide()
@@ -187,6 +195,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setFullscreen(fs: Boolean) {
         val exiting = !fs && _ui.value.isFullscreen
+        if (exiting && (_ui.value.section != MainSection.LIVE_TV || !player.state.value.isLive)) {
+            playbackJob?.cancel()
+            player.stop()
+        }
         _ui.value = _ui.value.copy(
             isFullscreen = fs,
             fullscreenExitNonce = if (exiting) _ui.value.fullscreenExitNonce + 1 else _ui.value.fullscreenExitNonce
@@ -539,17 +551,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             it.isLiveAt(System.currentTimeMillis() - res.effectiveOffset(srv?.profile?.epgOffsetMinutes ?: 0) * 60_000L)
         }
 
-        viewModelScope.launch {
+        val subtitleText = nowProg?.title ?: channel.categoryName
+        playbackJob?.cancel()
+        player.prepareLoading(channel.name, subtitleText, isLive = true)
+        playbackJob = viewModelScope.launch {
             try {
                 val (url, headers) = prov.resolveLiveUrl(channel)
                 player.playStream(
                     url = url,
                     headers = headers,
                     title = channel.name,
-                    subtitle = nowProg?.title ?: channel.categoryName,
+                    subtitle = subtitleText,
                     isLive = true
                 )
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Throwable) {
+                player.showError("Play error: ${e.message ?: "Failed"}")
                 _ui.value = _ui.value.copy(statusBanner = "Play error: ${e.message}")
             }
         }
@@ -610,9 +628,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun playCatchupProgram(channel: ChannelItem, program: EpgProgram) {
         val prov = providers[channel.serverId] ?: return
-        _ui.value = _ui.value.copy(showCatchupDialog = false, isFullscreen = true)
-        viewModelScope.launch {
+        val wasPlaying = player.state.value.isPlaying || _ui.value.previewingChannelKey != null
+        playbackJob?.cancel()
+        player.prepareLoading("${channel.name} · ↺", program.title, isLive = false)
+        _ui.value = _ui.value.copy(showCatchupDialog = false, previewingChannelKey = null, isFullscreen = true)
+        playbackJob = viewModelScope.launch {
             try {
+                if (wasPlaying && prov.type == SourceType.STALKER) delay(250)
                 val resolved = prov.resolveCatchupUrl(channel, program)
                     ?: throw IllegalStateException("Catchup URL not supported by this server")
                 player.playStream(
@@ -622,8 +644,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     subtitle = program.title,
                     isLive = false
                 )
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Throwable) {
-                _ui.value = _ui.value.copy(isFullscreen = false, statusBanner = "Catchup error: ${e.message}")
+                player.showError("Catchup error: ${e.message ?: "Failed"}")
+                _ui.value = _ui.value.copy(statusBanner = "Catchup error: ${e.message}")
             }
         }
     }
@@ -747,18 +772,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun playVod(item: VodItem) {
         val prov = providers[item.serverId] ?: return
+        val wasPlaying = player.state.value.isPlaying || _ui.value.previewingChannelKey != null
+        playbackJob?.cancel()
+        // Immediately stop any active Live TV stream & clear old media so Stalker frees the 1-connection slot!
+        player.prepareLoading(item.name, item.categoryName, isLive = false)
         _ui.value = _ui.value.copy(
             selectedVod = item,
             vodDetailsItem = null,
+            previewingChannelKey = null,
             isFullscreen = true,
             statusBanner = "Loading ${item.name}..."
         )
-        viewModelScope.launch {
+        playbackJob = viewModelScope.launch {
             try {
+                if (wasPlaying && prov.type == SourceType.STALKER) delay(300)
                 val (url, headers) = prov.resolveVodUrl(item)
                 player.playStream(url, headers, item.name, item.categoryName, isLive = false)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Throwable) {
-                _ui.value = _ui.value.copy(isFullscreen = false, statusBanner = "VOD error: ${e.message}")
+                player.showError("VOD error: ${e.message ?: "Unable to resolve movie link"}")
+                _ui.value = _ui.value.copy(statusBanner = "VOD error: ${e.message}")
             }
         }
     }
@@ -847,19 +881,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun playEpisode(series: SeriesItem, ep: EpisodeItem) {
         val prov = providers[ep.serverId] ?: return
-        _ui.value = _ui.value.copy(seriesDetailsItem = null, isFullscreen = true)
-        viewModelScope.launch {
+        val wasPlaying = player.state.value.isPlaying || _ui.value.previewingChannelKey != null
+        val epTitle = "${series.name} · S${ep.seasonNumber}E${ep.episodeNumber}"
+        playbackJob?.cancel()
+        player.prepareLoading(epTitle, ep.title, isLive = false)
+        _ui.value = _ui.value.copy(seriesDetailsItem = null, previewingChannelKey = null, isFullscreen = true)
+        playbackJob = viewModelScope.launch {
             try {
+                if (wasPlaying && prov.type == SourceType.STALKER) delay(300)
                 val (url, headers) = prov.resolveEpisodeUrl(ep)
                 player.playStream(
                     url = url,
                     headers = headers,
-                    title = "${series.name} · S${ep.seasonNumber}E${ep.episodeNumber}",
+                    title = epTitle,
                     subtitle = ep.title,
                     isLive = false
                 )
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Throwable) {
-                _ui.value = _ui.value.copy(isFullscreen = false, statusBanner = "Episode error: ${e.message}")
+                player.showError("Episode error: ${e.message ?: "Unable to resolve episode link"}")
+                _ui.value = _ui.value.copy(statusBanner = "Episode error: ${e.message}")
             }
         }
     }

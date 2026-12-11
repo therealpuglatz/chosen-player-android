@@ -578,17 +578,40 @@ class StalkerProvider(
     }
 
     private suspend fun tryCreateLink(type: String, cmd: String, seriesNum: String = ""): String {
-        if (cmd.isBlank()) return ""
-        val js = callJs(
-            type, "create_link",
-            "cmd" to cmd,
-            "series" to seriesNum,
-            "forced_storage" to "undefined",
-            "disable_ad" to "0",
-            "download" to "0"
-        ) as? JSONObject
-        val raw = js?.optString("cmd", "")?.trim() ?: ""
-        return extractHttpUrl(raw)
+        val cleanCmd = cmd.trim()
+        if (cleanCmd.isEmpty()) return ""
+
+        val attempts: List<Array<Pair<String, String>>> = listOf(
+            arrayOf(
+                "cmd" to cleanCmd,
+                "series" to seriesNum,
+                "forced_storage" to "undefined",
+                "disable_ad" to "0",
+                "download" to "0"
+            ),
+            arrayOf(
+                "cmd" to cleanCmd,
+                "series" to seriesNum,
+                "forced_storage" to "0",
+                "disable_ad" to "0",
+                "download" to "0",
+                "force_ch_link_check" to "0"
+            ),
+            if (seriesNum.isNotEmpty()) arrayOf("cmd" to cleanCmd, "series" to seriesNum)
+            else arrayOf("cmd" to cleanCmd)
+        )
+
+        for (args in attempts) {
+            val js = runCatching { callJs(type, "create_link", *args) }.getOrNull() ?: continue
+            val raw = when (js) {
+                is JSONObject -> js.optString("cmd", "").trim()
+                is String -> js.trim()
+                else -> ""
+            }
+            val url = extractHttpUrl(raw)
+            if (url.isNotEmpty()) return url
+        }
+        return ""
     }
 
     private fun extractHttpUrl(raw: String): String {
@@ -598,7 +621,6 @@ class StalkerProvider(
             ?: s.indexOf("rtsp://")
         if (idx < 0) return ""
         s = s.substring(idx).trim()
-        // Only split on whitespace if followed by a second flag/token, else encode spaces in media filenames
         val spaceIdx = s.indexOf(' ')
         if (spaceIdx > 0) {
             val tail = s.substring(spaceIdx + 1).trim()
@@ -608,7 +630,6 @@ class StalkerProvider(
                 s = s.replace(" ", "%20")
             }
         }
-        // Rewrite http://localhost/... or http://127.0.0.1/... to the portal's actual host
         if (s.startsWith("http://localhost", true) || s.startsWith("http://127.0.0.1", true)) {
             runCatching {
                 val portalUri = URI(endpointUrl)
@@ -619,23 +640,6 @@ class StalkerProvider(
         }
         return s.trim()
     }
-
-    private suspend fun isStreamReachable(url: String, headers: Map<String, String>): Boolean =
-        withContext(Dispatchers.IO) {
-            try {
-                val reqBuilder = Request.Builder()
-                    .url(url)
-                    .header("Range", "bytes=0-2047")
-                for ((k, v) in headers) if (v.isNotBlank()) reqBuilder.header(k, v)
-                SharedHttp.client.newCall(reqBuilder.build()).execute().use { resp ->
-                    val code = resp.code
-                    val ct = (resp.header("Content-Type") ?: "").lowercase(Locale.ROOT)
-                    (code in 200..299 || code == 206) && !ct.contains("text/html")
-                }
-            } catch (_: Exception) {
-                false
-            }
-        }
 
     private fun resolveAbsoluteUrl(raw: String): String {
         val s = raw.trim()
@@ -662,25 +666,18 @@ class StalkerProvider(
     override suspend fun resolveVodUrl(item: VodItem): Pair<String, Map<String, String>> {
         val headers = buildStreamHeaders()
 
+        // IMPORTANT: Never send an extra Range/HEAD HTTP probe on a Stalker create_link URL,
+        // because many Stalker portals issue single-use play_tokens! Return the fresh URL directly.
         suspend fun resolveAttempt(): String {
-            val resolvedUrls = LinkedHashSet<String>()
-
-            // 1. If the movie already carries an explicit cmd, try create_link on it first
             val rawCmd = item.cmd.trim()
+
+            // 1. Direct create_link with the movie's cmd (fastest path on most Stalker portals)
             if (rawCmd.isNotEmpty()) {
-                val u = runCatching { tryCreateLink("vod", rawCmd, "") }.getOrDefault("")
-                if (u.isNotEmpty()) {
-                    if (isStreamReachable(u, headers)) return u
-                    resolvedUrls.add(u)
-                }
-                val direct = extractHttpUrl(rawCmd)
-                if (direct.isNotEmpty()) {
-                    if (isStreamReachable(direct, headers)) return direct
-                    resolvedUrls.add(direct)
-                }
+                val u = tryCreateLink("vod", rawCmd, "")
+                if (u.isNotEmpty()) return u
             }
 
-            // 2. Ministra v5+ movie_id file lookup (real file_id differs from movie_id!)
+            // 2. Ministra v5+ movie_id -> file list lookup (real file_id often differs from movie_id)
             val fileRows = runCatching {
                 extractArray(callJs("vod", "get_ordered_list", "movie_id" to item.id, "season_id" to "0", "episode_id" to "0", "p" to "1"))
             }.getOrDefault(emptyList())
@@ -688,33 +685,26 @@ class StalkerProvider(
             for (row in fileRows) {
                 val fCmd = row.optString("cmd", "").trim()
                 val fId = row.optString("id", "").trim()
-                val subCmds = LinkedHashSet<String>()
-                if (fCmd.isNotEmpty()) subCmds.add(fCmd)
-                if (fId.isNotEmpty()) subCmds.add("/media/file_$fId.mpg")
-                for (sc in subCmds) {
-                    val u = runCatching { tryCreateLink("vod", sc, "") }.getOrDefault("")
-                    if (u.isNotEmpty()) {
-                        if (isStreamReachable(u, headers)) return u
-                        resolvedUrls.add(u)
-                    }
-                    val direct = extractHttpUrl(sc)
-                    if (direct.isNotEmpty()) {
-                        if (isStreamReachable(direct, headers)) return direct
-                        resolvedUrls.add(direct)
-                    }
+                if (fCmd.isNotEmpty()) {
+                    val u = tryCreateLink("vod", fCmd, "")
+                    if (u.isNotEmpty()) return u
+                    val direct = extractHttpUrl(fCmd)
+                    if (direct.isNotEmpty()) return direct
+                }
+                if (fId.isNotEmpty()) {
+                    val u = tryCreateLink("vod", "/media/file_$fId.mpg", "")
+                    if (u.isNotEmpty()) return u
                 }
             }
 
-            // 3. Fallback: classic Stalker /media/file_<movie_id>.mpg
+            // 3. Classic Stalker /media/file_<movie_id>.mpg fallback
             if (item.id.isNotBlank()) {
-                val u = runCatching { tryCreateLink("vod", "/media/file_${item.id}.mpg", "") }.getOrDefault("")
-                if (u.isNotEmpty()) {
-                    if (isStreamReachable(u, headers)) return u
-                    resolvedUrls.add(u)
-                }
+                val u = tryCreateLink("vod", "/media/file_${item.id}.mpg", "")
+                if (u.isNotEmpty()) return u
             }
 
-            return resolvedUrls.firstOrNull() ?: ""
+            // 4. Direct HTTP URL embedded in item.cmd (if portal returns direct links)
+            return extractHttpUrl(rawCmd)
         }
 
         var url = resolveAttempt()
@@ -729,13 +719,26 @@ class StalkerProvider(
     }
 
     override suspend fun resolveEpisodeUrl(episode: EpisodeItem): Pair<String, Map<String, String>> {
-        val baseCmd = episode.cmd.ifBlank { "/media/file_${episode.id}.mpg" }
-        var url = runCatching { tryCreateLink("vod", baseCmd, episode.episodeNumber.toString()) }.getOrDefault("")
+        val baseCmd = episode.cmd.trim().ifBlank { "/media/file_${episode.id}.mpg" }
+        val epNum = episode.episodeNumber.toString()
+
+        suspend fun resolveAttempt(): String {
+            var u = tryCreateLink("vod", baseCmd, epNum)
+            if (u.isNotEmpty()) return u
+            u = tryCreateLink("series", baseCmd, epNum)
+            if (u.isNotEmpty()) return u
+            if (episode.id.isNotBlank()) {
+                u = tryCreateLink("vod", "/media/file_${episode.id}.mpg", epNum)
+                if (u.isNotEmpty()) return u
+            }
+            return extractHttpUrl(baseCmd)
+        }
+
+        var url = resolveAttempt()
         if (url.isEmpty()) {
             refreshSession()
-            url = runCatching { tryCreateLink("vod", baseCmd, episode.episodeNumber.toString()) }.getOrDefault("")
+            url = resolveAttempt()
         }
-        if (url.isEmpty()) url = extractHttpUrl(baseCmd)
         if (url.isEmpty()) throw IllegalStateException("Portal did not return a playable episode URL")
         return url to buildStreamHeaders()
     }

@@ -3,6 +3,7 @@ package com.chosenplayer.tv.player
 import android.content.Context
 import android.net.Uri
 import androidx.annotation.OptIn
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
@@ -18,10 +19,12 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import java.io.File
@@ -34,6 +37,12 @@ data class MediaTrackOption(
     val selected: Boolean
 )
 
+data class PlayerProgress(
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L
+)
+
+// Kept free of per-second positionMs ticks so steady playback causes ZERO Compose recompositions!
 data class PlayerUiState(
     val title: String = "",
     val subtitle: String = "",
@@ -41,8 +50,6 @@ data class PlayerUiState(
     val isPlaying: Boolean = false,
     val isBuffering: Boolean = false,
     val errorMessage: String? = null,
-    val positionMs: Long = 0L,
-    val durationMs: Long = 0L,
     val resizeMode: Int = AspectRatioFrameLayout.RESIZE_MODE_FIT,
     val audioTracks: List<MediaTrackOption> = emptyList(),
     val subtitleTracks: List<MediaTrackOption> = emptyList()
@@ -50,40 +57,60 @@ data class PlayerUiState(
 
 @OptIn(UnstableApi::class)
 class ChosenExoPlayer(private val context: Context) {
-    // Dedicated HTTP/1.1 client for video streaming so EPG/IMDb calls never starve playback
     private val streamHttpClient: OkHttpClient = OkHttpClient.Builder()
         .protocols(listOf(Protocol.HTTP_1_1))
+        .connectionPool(ConnectionPool(4, 2, TimeUnit.MINUTES))
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .retryOnConnectionFailure(true)
         .build()
 
     private val httpFactory = OkHttpDataSource.Factory(streamHttpClient)
-        .setUserAgent("ChosenPlayer/1.2 (AndroidTV)")
+        .setUserAgent("ChosenPlayer/1.4 (AndroidTV)")
 
     private val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
 
     private val extractorsFactory = DefaultExtractorsFactory()
         .setConstantBitrateSeekingEnabled(true)
 
-    // Enable decoder fallback so Android TV boxes gracefully handle MKV / High-profile H264 / HEVC / AC3
+    // Prefer Android TV hardware MediaCodec decoders first, with automatic fallback if a stream needs it
     private val renderersFactory = DefaultRenderersFactory(context)
-        .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+        .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
         .setEnableDecoderFallback(true)
 
+    private val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
+        .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(5))
+
+    private val audioAttrs = AudioAttributes.Builder()
+        .setUsage(C.USAGE_MEDIA)
+        .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+        .build()
+
     val exoPlayer: ExoPlayer = ExoPlayer.Builder(context, renderersFactory)
-        .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory))
+        .setMediaSourceFactory(mediaSourceFactory)
+        .setAudioAttributes(audioAttrs, true)
+        .setHandleAudioBecomingNoisy(true)
         .setLoadControl(
             DefaultLoadControl.Builder()
-                .setBufferDurationsMs(12_000, 40_000, 1_500, 3_000)
+                .setBufferDurationsMs(
+                    /* minBufferMs = */ 25_000,
+                    /* maxBufferMs = */ 60_000,
+                    /* bufferForPlaybackMs = */ 2_000,
+                    /* bufferForPlaybackAfterRebufferMs = */ 4_000
+                )
+                .setBackBuffer(10_000, true)
+                .setPrioritizeTimeOverSizeThresholds(true)
                 .build()
         )
         .build()
 
     private val _state = MutableStateFlow(PlayerUiState())
     val state: StateFlow<PlayerUiState> = _state
+
+    private val _progress = MutableStateFlow(PlayerProgress())
+    val progress: StateFlow<PlayerProgress> = _progress
 
     private var currentUrl: String = ""
     private var currentHeaders: Map<String, String> = emptyMap()
@@ -94,22 +121,24 @@ class ChosenExoPlayer(private val context: Context) {
         exoPlayer.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 val dur = readSafeDurationMs()
+                if (dur > 0L && dur != _progress.value.durationMs) {
+                    _progress.value = _progress.value.copy(durationMs = dur)
+                }
                 _state.value = _state.value.copy(
                     isBuffering = playbackState == Player.STATE_BUFFERING,
-                    isPlaying = exoPlayer.isPlaying,
-                    durationMs = dur
+                    isPlaying = exoPlayer.isPlaying
                 )
             }
 
             override fun onTimelineChanged(timeline: Timeline, reason: Int) {
                 val dur = readSafeDurationMs()
-                if (dur > 0L && dur != _state.value.durationMs) {
-                    _state.value = _state.value.copy(durationMs = dur)
+                if (dur > 0L && dur != _progress.value.durationMs) {
+                    _progress.value = _progress.value.copy(durationMs = dur)
                 }
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
-                _state.value = _state.value.copy(isPlaying = isPlaying, durationMs = readSafeDurationMs())
+                _state.value = _state.value.copy(isPlaying = isPlaying)
             }
 
             override fun onTracksChanged(tracks: Tracks) {
@@ -133,6 +162,33 @@ class ChosenExoPlayer(private val context: Context) {
         return if (raw != C.TIME_UNSET && raw > 0L) raw else 0L
     }
 
+    fun prepareLoading(title: String, subtitle: String, isLive: Boolean) {
+        exoPlayer.stop()
+        exoPlayer.clearMediaItems()
+        currentUrl = ""
+        _progress.value = PlayerProgress(0L, 0L)
+        _state.value = _state.value.copy(
+            title = title,
+            subtitle = subtitle,
+            isLive = isLive,
+            isPlaying = false,
+            isBuffering = true,
+            errorMessage = null,
+            audioTracks = emptyList(),
+            subtitleTracks = emptyList()
+        )
+    }
+
+    fun showError(message: String) {
+        exoPlayer.stop()
+        exoPlayer.clearMediaItems()
+        _state.value = _state.value.copy(
+            isBuffering = false,
+            isPlaying = false,
+            errorMessage = message
+        )
+    }
+
     fun playStream(
         url: String,
         headers: Map<String, String>,
@@ -146,14 +202,7 @@ class ChosenExoPlayer(private val context: Context) {
         val cleanUrl = url.trim()
         val lower = cleanUrl.lowercase()
         if (!(lower.startsWith("http://") || lower.startsWith("https://") || lower.startsWith("rtsp://") || lower.startsWith("file://"))) {
-            _state.value = _state.value.copy(
-                title = title,
-                subtitle = subtitle,
-                isLive = isLive,
-                isBuffering = false,
-                isPlaying = false,
-                errorMessage = "Invalid stream URL returned by server"
-            )
+            showError("Invalid stream URL returned by server")
             return
         }
 
@@ -165,7 +214,7 @@ class ChosenExoPlayer(private val context: Context) {
         val reqHeaders = HashMap<String, String>()
         headers.forEach { (k, v) -> if (v.isNotBlank()) reqHeaders[k] = v }
         if (!reqHeaders.containsKey("User-Agent")) {
-            reqHeaders["User-Agent"] = "ChosenPlayer/1.2 (AndroidTV)"
+            reqHeaders["User-Agent"] = "ChosenPlayer/1.4 (AndroidTV)"
         }
         reqHeaders["Accept"] = "*/*"
         httpFactory.setDefaultRequestProperties(reqHeaders)
@@ -185,17 +234,17 @@ class ChosenExoPlayer(private val context: Context) {
             itemBuilder.setSubtitleConfigurations(listOf(subCfg))
         }
 
+        _progress.value = PlayerProgress(positionMs = startPositionMs, durationMs = 0L)
         _state.value = _state.value.copy(
             title = title,
             subtitle = subtitle,
             isLive = isLive,
             isBuffering = true,
-            errorMessage = null,
-            positionMs = startPositionMs,
-            durationMs = 0L
+            errorMessage = null
         )
 
         exoPlayer.stop()
+        exoPlayer.clearMediaItems()
         exoPlayer.setMediaItem(itemBuilder.build(), startPositionMs)
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
@@ -236,20 +285,15 @@ class ChosenExoPlayer(private val context: Context) {
         val cur = exoPlayer.currentPosition.coerceAtLeast(0L)
         val target = if (dur > 0L) (cur + deltaMs).coerceIn(0L, dur) else (cur + deltaMs).coerceAtLeast(0L)
         exoPlayer.seekTo(target)
-        pollProgress()
-    }
-
-    fun seekToFraction(fraction: Float) {
-        val dur = readSafeDurationMs()
-        if (dur <= 0L) return
-        val target = (dur * fraction.coerceIn(0f, 1f)).toLong()
-        exoPlayer.seekTo(target)
-        pollProgress()
+        pollProgress(force = true)
     }
 
     fun stop() {
         exoPlayer.stop()
-        _state.value = _state.value.copy(isPlaying = false, isBuffering = false)
+        exoPlayer.clearMediaItems()
+        currentUrl = ""
+        _progress.value = PlayerProgress(0L, 0L)
+        _state.value = _state.value.copy(isPlaying = false, isBuffering = false, errorMessage = null)
     }
 
     fun setResizeMode(mode: Int) {
@@ -277,11 +321,13 @@ class ChosenExoPlayer(private val context: Context) {
         exoPlayer.trackSelectionParameters = builder.build()
     }
 
-    fun pollProgress() {
+    fun pollProgress(force: Boolean = false) {
+        if (!force && (_state.value.isLive || !exoPlayer.isPlaying)) return
         val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
         val dur = readSafeDurationMs()
-        if (pos != _state.value.positionMs || dur != _state.value.durationMs) {
-            _state.value = _state.value.copy(positionMs = pos, durationMs = dur)
+        val cur = _progress.value
+        if (pos != cur.positionMs || dur != cur.durationMs) {
+            _progress.value = PlayerProgress(positionMs = pos, durationMs = dur)
         }
     }
 
