@@ -370,22 +370,37 @@ class XtreamProvider(
         return scoped.subList(start, end) to (end < scoped.size)
     }
 
+    private fun relevanceRank(name: String, origName: String, qLower: String): Int {
+        val n = name.lowercase(Locale.ROOT)
+        val o = origName.lowercase(Locale.ROOT)
+        return when {
+            n == qLower || o == qLower -> 0
+            n.startsWith(qLower) || o.startsWith(qLower) -> 1
+            n.contains(qLower) || o.contains(qLower) -> 2
+            else -> 3
+        }
+    }
+
     override suspend fun searchVod(query: String): List<VodItem> {
-        val tokens = query.trim().lowercase(Locale.ROOT).split(Regex("\\s+")).filter { it.isNotEmpty() }
+        val qLower = query.trim().lowercase(Locale.ROOT)
+        val tokens = qLower.split(Regex("\\s+")).filter { it.isNotEmpty() }
         if (tokens.isEmpty()) return emptyList()
         return ensureVodCache().filter { item ->
-            val hay = item.name.lowercase(Locale.ROOT)
+            val hay = "${item.name} ${item.originalName}".lowercase(Locale.ROOT)
             tokens.all { hay.contains(it) }
-        }.take(150)
+        }.sortedWith(compareBy<VodItem> { relevanceRank(it.name, it.originalName, qLower) }.thenBy { it.name.lowercase(Locale.ROOT) })
+            .take(150)
     }
 
     override suspend fun searchSeries(query: String): List<SeriesItem> {
-        val tokens = query.trim().lowercase(Locale.ROOT).split(Regex("\\s+")).filter { it.isNotEmpty() }
+        val qLower = query.trim().lowercase(Locale.ROOT)
+        val tokens = qLower.split(Regex("\\s+")).filter { it.isNotEmpty() }
         if (tokens.isEmpty()) return emptyList()
         return ensureSeriesCache().filter { item ->
-            val hay = item.name.lowercase(Locale.ROOT)
+            val hay = "${item.name} ${item.originalName}".lowercase(Locale.ROOT)
             tokens.all { hay.contains(it) }
-        }.take(150)
+        }.sortedWith(compareBy<SeriesItem> { relevanceRank(it.name, it.originalName, qLower) }.thenBy { it.name.lowercase(Locale.ROOT) })
+            .take(150)
     }
 
     private val seriesInfoCache = HashMap<String, JSONObject>()

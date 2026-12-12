@@ -203,7 +203,8 @@ data class AppSettings(
     val hideEpg: Boolean = false,
     val lastServerId: String = "",
     val lastChannelByServer: Map<String, String> = emptyMap(),
-    val lastCategoryByServer: Map<String, String> = emptyMap()
+    val lastCategoryByServer: Map<String, String> = emptyMap(),
+    val themeId: String = "coronation"
 )
 
 data class UpdateReleaseInfo(

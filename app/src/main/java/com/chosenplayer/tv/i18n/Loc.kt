@@ -119,6 +119,12 @@ object Loc {
         "◄ Channels · ▲▼ Zap" to "◄ ערוצים · ▲▼ זאפינג",
         "◄ Categories · OK Play · ► Close" to "◄ קטגוריות · OK נגן · ► סגור",
         "► Back to Channels" to "► חזרה לערוצים",
+        "Themes" to "ערכות נושא",
+        "Choose Theme" to "בחר ערכת צבעים",
+        "Active" to "פעיל",
+        "Searching..." to "מחפש...",
+        "No matching series found" to "לא נמצאו סדרות תואמות",
+        "No matching movies found" to "לא נמצאו סרטים תואמים",
         "Fit" to "התאם למסך",
         "Stretch" to "מתיחה מלאה",
         "Zoom" to "זום (מילוי)"

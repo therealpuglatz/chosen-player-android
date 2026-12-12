@@ -12,6 +12,7 @@ import com.chosenplayer.tv.player.StreamRecorder
 import com.chosenplayer.tv.sources.*
 import com.chosenplayer.tv.storage.AppStorage
 import com.chosenplayer.tv.storage.SecretStore
+import com.chosenplayer.tv.ui.theme.applyAppThemePreset
 import com.chosenplayer.tv.updates.ApkUpdateService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -49,6 +50,8 @@ data class SportsGuideRow(
 data class AppUiState(
     val showSplash: Boolean = true,
     val showExitDialog: Boolean = false,
+    val showThemesDialog: Boolean = false,
+    val themeId: String = "coronation",
     val section: MainSection = MainSection.LIVE_TV,
     val language: String = "en",
     val statusBanner: String = "",
@@ -77,9 +80,15 @@ data class AppUiState(
     val sportsLoading: Boolean = false,
     val sportsOnlyWithEpg: Boolean = true,
     val sportsQuery: String = "",
+    // Currently playing VOD / Series Episode tracking (for exact subtitle season/episode lookup!)
+    val playingMediaKind: String = "",
+    val playingVod: VodItem? = null,
+    val playingSeries: SeriesItem? = null,
+    val playingEpisode: EpisodeItem? = null,
     // VOD & Series + Autocomplete Suggestions
     val vodItems: List<VodItem> = emptyList(),
     val vodSuggestions: List<VodItem> = emptyList(),
+    val vodSearching: Boolean = false,
     val vodCategoryId: String = "*",
     val vodSearchQuery: String = "",
     val vodLoading: Boolean = false,
@@ -87,6 +96,7 @@ data class AppUiState(
     val vodDetailsItem: VodItem? = null,
     val seriesItems: List<SeriesItem> = emptyList(),
     val seriesSuggestions: List<SeriesItem> = emptyList(),
+    val seriesSearching: Boolean = false,
     val seriesCategoryId: String = "*",
     val seriesSearchQuery: String = "",
     val seriesLoading: Boolean = false,
@@ -97,10 +107,12 @@ data class AppUiState(
     val seasons: List<SeasonItem> = emptyList(),
     val selectedSeason: SeasonItem? = null,
     val episodes: List<EpisodeItem> = emptyList(),
+    val selectedImdbForKey: String = "",
     val selectedImdb: ImdbMeta? = null,
     val imdbLoading: Boolean = false,
     // Subtitles
     val showSubtitlesDialog: Boolean = false,
+    val subtitleHeaderContext: String = "",
     val subtitleResults: List<SubtitleItem> = emptyList(),
     val subtitlesLoading: Boolean = false,
     val subtitleMessage: String = "",
@@ -152,7 +164,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val startupServerId = settings.lastServerId
             .takeIf { it.isNotBlank() && savedServers.any { s -> s.id == it } }
 
+        applyAppThemePreset(settings.themeId)
         _ui.value = _ui.value.copy(
+            themeId = settings.themeId,
             language = settings.language,
             favorites = favs,
             servers = savedServers.map { RuntimeServerState(profile = it, statusText = "Offline") },
@@ -199,6 +213,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun dismissExitDialog() {
         _ui.value = _ui.value.copy(showExitDialog = false)
+    }
+
+    fun openThemesDialog() {
+        _ui.value = _ui.value.copy(showThemesDialog = true)
+    }
+
+    fun closeThemesDialog() {
+        _ui.value = _ui.value.copy(showThemesDialog = false)
+    }
+
+    fun setTheme(themeId: String) {
+        applyAppThemePreset(themeId)
+        val cur = storage.loadSettings()
+        storage.saveSettings(cur.copy(themeId = themeId))
+        _ui.value = _ui.value.copy(themeId = themeId)
     }
 
     fun setSection(sec: MainSection) {
@@ -591,6 +620,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             selectedChannel = channel,
             previewingChannelKey = channel.uniqueKey,
             playingRadioStation = null,
+            playingMediaKind = "live",
+            playingVod = null,
+            playingSeries = null,
+            playingEpisode = null,
             isFullscreen = goFullscreen,
             zapNonce = if (goFullscreen) _ui.value.zapNonce + 1 else _ui.value.zapNonce
         )
@@ -758,7 +791,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val wasPlaying = player.state.value.isPlaying || _ui.value.previewingChannelKey != null
         playbackJob?.cancel()
         player.prepareLoading("${channel.name} · ↺", program.title, isLive = false)
-        _ui.value = _ui.value.copy(showCatchupDialog = false, previewingChannelKey = null, isFullscreen = true)
+        _ui.value = _ui.value.copy(
+            showCatchupDialog = false,
+            previewingChannelKey = null,
+            playingMediaKind = "catchup",
+            playingVod = null,
+            playingSeries = null,
+            playingEpisode = null,
+            isFullscreen = true
+        )
         playbackJob = viewModelScope.launch {
             try {
                 if (wasPlaying && prov.type == SourceType.STALKER) delay(250)
@@ -863,26 +904,95 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    // ==================== VOD & SERIES + LIVE AUTOCOMPLETE SUGGESTIONS (FIX #9) ====================
+    // ==================== VOD & SERIES + LIVE AUTOCOMPLETE SUGGESTIONS ====================
+
+    private val loadedSeriesCache = HashMap<String, LinkedHashMap<String, SeriesItem>>()
+    private val loadedVodCache = HashMap<String, LinkedHashMap<String, VodItem>>()
+
+    private fun cacheSeriesList(serverId: String, items: List<SeriesItem>) {
+        if (items.isEmpty()) return
+        val map = loadedSeriesCache.getOrPut(serverId) { LinkedHashMap() }
+        for (it in items) map[it.uniqueKey] = it
+    }
+
+    private fun cacheVodList(serverId: String, items: List<VodItem>) {
+        if (items.isEmpty()) return
+        val map = loadedVodCache.getOrPut(serverId) { LinkedHashMap() }
+        for (it in items) map[it.uniqueKey] = it
+    }
+
+    private fun localSeriesMatches(serverId: String, query: String): List<SeriesItem> {
+        val qLower = query.trim().lowercase(Locale.ROOT)
+        val tokens = qLower.split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (tokens.isEmpty()) return emptyList()
+        val pool = loadedSeriesCache[serverId]?.values ?: emptyList()
+        return pool.filter { s ->
+            val hay = "${s.name} ${s.originalName}".lowercase(Locale.ROOT)
+            tokens.all { hay.contains(it) }
+        }.sortedWith(
+            compareBy<SeriesItem> {
+                val n = it.name.lowercase(Locale.ROOT)
+                when {
+                    n == qLower -> 0
+                    n.startsWith(qLower) -> 1
+                    n.contains(qLower) -> 2
+                    else -> 3
+                }
+            }.thenBy { it.name.lowercase(Locale.ROOT) }
+        )
+    }
+
+    private fun localVodMatches(serverId: String, query: String): List<VodItem> {
+        val qLower = query.trim().lowercase(Locale.ROOT)
+        val tokens = qLower.split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (tokens.isEmpty()) return emptyList()
+        val pool = loadedVodCache[serverId]?.values ?: emptyList()
+        return pool.filter { v ->
+            val hay = "${v.name} ${v.originalName}".lowercase(Locale.ROOT)
+            tokens.all { hay.contains(it) }
+        }.sortedWith(
+            compareBy<VodItem> {
+                val n = it.name.lowercase(Locale.ROOT)
+                when {
+                    n == qLower -> 0
+                    n.startsWith(qLower) -> 1
+                    n.contains(qLower) -> 2
+                    else -> 3
+                }
+            }.thenBy { it.name.lowercase(Locale.ROOT) }
+        )
+    }
 
     fun onVodSearchQueryChanged(query: String) {
-        _ui.value = _ui.value.copy(vodSearchQuery = query)
-        vodSuggestJob?.cancel()
         val trimmed = query.trim()
+        vodSuggestJob?.cancel()
         if (trimmed.length < 2) {
-            _ui.value = _ui.value.copy(vodSuggestions = emptyList())
+            _ui.value = _ui.value.copy(vodSearchQuery = query, vodSuggestions = emptyList(), vodSearching = false)
             if (trimmed.isEmpty()) loadVod(_ui.value.vodCategoryId, "")
             return
         }
-        val srvId = _ui.value.activeServerId ?: _ui.value.servers.firstOrNull { it.connected }?.profile?.id ?: return
+        val srvId = _ui.value.activeServerId ?: _ui.value.servers.firstOrNull { it.connected }?.profile?.id ?: run {
+            _ui.value = _ui.value.copy(vodSearchQuery = query)
+            return
+        }
         val prov = providers[srvId] ?: return
+        val instantLocal = localVodMatches(srvId, trimmed)
+        _ui.value = _ui.value.copy(
+            vodSearchQuery = query,
+            vodSearching = true,
+            vodSuggestions = instantLocal.take(12),
+            vodItems = if (instantLocal.isNotEmpty()) instantLocal else _ui.value.vodItems
+        )
         vodSuggestJob = viewModelScope.launch {
-            delay(260)
-            val hits = runCatching { prov.searchVod(trimmed) }.getOrDefault(emptyList()).distinctBy { it.uniqueKey }
+            delay(220)
+            val remote = runCatching { prov.searchVod(trimmed) }.getOrDefault(emptyList())
+            cacheVodList(srvId, remote)
+            val merged = (remote + localVodMatches(srvId, trimmed)).distinctBy { it.uniqueKey }
             if (_ui.value.vodSearchQuery.trim() == trimmed) {
                 _ui.value = _ui.value.copy(
-                    vodSuggestions = hits.take(10),
-                    vodItems = hits
+                    vodSearching = false,
+                    vodSuggestions = merged.take(12),
+                    vodItems = merged
                 )
             }
         }
@@ -892,32 +1002,37 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val srvId = _ui.value.activeServerId ?: _ui.value.servers.firstOrNull { it.connected }?.profile?.id ?: return
         val prov = providers[srvId] ?: return
         vodSuggestJob?.cancel()
+        val trimmed = searchQuery.trim()
         _ui.value = _ui.value.copy(
             vodLoading = true,
+            vodSearching = false,
             vodCategoryId = categoryId,
             vodSearchQuery = searchQuery,
-            vodSuggestions = if (searchQuery.trim().length < 2) emptyList() else _ui.value.vodSuggestions
+            vodSuggestions = if (trimmed.length < 2) emptyList() else _ui.value.vodSuggestions
         )
         viewModelScope.launch {
             val items = runCatching {
-                if (searchQuery.trim().length >= 2) prov.searchVod(searchQuery.trim())
+                if (trimmed.length >= 2) prov.searchVod(trimmed)
                 else prov.getVodItems(categoryId, 1).first
             }.getOrDefault(emptyList()).distinctBy { it.uniqueKey }
+            cacheVodList(srvId, items)
             _ui.value = _ui.value.copy(
                 vodItems = items,
-                vodSuggestions = if (searchQuery.trim().length >= 2) items.take(10) else emptyList(),
+                vodSuggestions = if (trimmed.length >= 2) items.take(12) else emptyList(),
                 vodLoading = false
             )
         }
     }
 
     fun selectVod(item: VodItem) {
-        if (_ui.value.selectedVod?.uniqueKey == item.uniqueKey && _ui.value.selectedImdb != null) return
-        _ui.value = _ui.value.copy(selectedVod = item, selectedImdb = null, imdbLoading = true)
+        if (_ui.value.selectedVod?.uniqueKey == item.uniqueKey && _ui.value.selectedImdbForKey == item.uniqueKey && _ui.value.selectedImdb != null) return
+        _ui.value = _ui.value.copy(selectedVod = item, selectedImdb = null, selectedImdbForKey = item.uniqueKey, imdbLoading = true)
         imdbJob?.cancel()
         imdbJob = viewModelScope.launch {
             val meta = runCatching { imdbService.lookup(item.originalName.ifBlank { item.name }, isSeries = false) }.getOrNull()
-            _ui.value = _ui.value.copy(selectedImdb = meta, imdbLoading = false)
+            if (_ui.value.selectedImdbForKey == item.uniqueKey) {
+                _ui.value = _ui.value.copy(selectedImdb = meta, imdbLoading = false)
+            }
         }
     }
 
@@ -939,6 +1054,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             selectedVod = item,
             vodDetailsItem = null,
             previewingChannelKey = null,
+            playingMediaKind = "vod",
+            playingVod = item,
+            playingSeries = null,
+            playingEpisode = null,
             isFullscreen = true,
             statusBanner = "Loading ${item.name}..."
         )
@@ -957,23 +1076,35 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun onSeriesSearchQueryChanged(query: String) {
-        _ui.value = _ui.value.copy(seriesSearchQuery = query)
-        seriesSuggestJob?.cancel()
         val trimmed = query.trim()
+        seriesSuggestJob?.cancel()
         if (trimmed.length < 2) {
-            _ui.value = _ui.value.copy(seriesSuggestions = emptyList())
+            _ui.value = _ui.value.copy(seriesSearchQuery = query, seriesSuggestions = emptyList(), seriesSearching = false)
             if (trimmed.isEmpty()) loadSeries(_ui.value.seriesCategoryId, "")
             return
         }
-        val srvId = _ui.value.activeServerId ?: _ui.value.servers.firstOrNull { it.connected }?.profile?.id ?: return
+        val srvId = _ui.value.activeServerId ?: _ui.value.servers.firstOrNull { it.connected }?.profile?.id ?: run {
+            _ui.value = _ui.value.copy(seriesSearchQuery = query)
+            return
+        }
         val prov = providers[srvId] ?: return
+        val instantLocal = localSeriesMatches(srvId, trimmed)
+        _ui.value = _ui.value.copy(
+            seriesSearchQuery = query,
+            seriesSearching = true,
+            seriesSuggestions = instantLocal.take(12),
+            seriesItems = if (instantLocal.isNotEmpty()) instantLocal else _ui.value.seriesItems
+        )
         seriesSuggestJob = viewModelScope.launch {
-            delay(260)
-            val hits = runCatching { prov.searchSeries(trimmed) }.getOrDefault(emptyList()).distinctBy { it.uniqueKey }
+            delay(220)
+            val remote = runCatching { prov.searchSeries(trimmed) }.getOrDefault(emptyList())
+            cacheSeriesList(srvId, remote)
+            val merged = (remote + localSeriesMatches(srvId, trimmed)).distinctBy { it.uniqueKey }
             if (_ui.value.seriesSearchQuery.trim() == trimmed) {
                 _ui.value = _ui.value.copy(
-                    seriesSuggestions = hits.take(10),
-                    seriesItems = hits
+                    seriesSearching = false,
+                    seriesSuggestions = merged.take(12),
+                    seriesItems = merged
                 )
             }
         }
@@ -983,20 +1114,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val srvId = _ui.value.activeServerId ?: _ui.value.servers.firstOrNull { it.connected }?.profile?.id ?: return
         val prov = providers[srvId] ?: return
         seriesSuggestJob?.cancel()
+        val trimmed = searchQuery.trim()
         _ui.value = _ui.value.copy(
             seriesLoading = true,
+            seriesSearching = false,
             seriesCategoryId = categoryId,
             seriesSearchQuery = searchQuery,
-            seriesSuggestions = if (searchQuery.trim().length < 2) emptyList() else _ui.value.seriesSuggestions
+            seriesSuggestions = if (trimmed.length < 2) emptyList() else _ui.value.seriesSuggestions
         )
         viewModelScope.launch {
             val items = runCatching {
-                if (searchQuery.trim().length >= 2) prov.searchSeries(searchQuery.trim())
+                if (trimmed.length >= 2) prov.searchSeries(trimmed)
                 else prov.getSeriesItems(categoryId, 1).first
             }.getOrDefault(emptyList()).distinctBy { it.uniqueKey }
+            cacheSeriesList(srvId, items)
             _ui.value = _ui.value.copy(
                 seriesItems = items,
-                seriesSuggestions = if (searchQuery.trim().length >= 2) items.take(10) else emptyList(),
+                seriesSuggestions = if (trimmed.length >= 2) items.take(12) else emptyList(),
                 seriesLoading = false
             )
         }
@@ -1013,12 +1147,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             selectedSeason = null,
             episodes = emptyList(),
             selectedImdb = null,
+            selectedImdbForKey = item.uniqueKey,
             imdbLoading = true
         )
         imdbJob?.cancel()
         imdbJob = viewModelScope.launch {
             val meta = runCatching { imdbService.lookup(item.originalName.ifBlank { item.name }, isSeries = true) }.getOrNull()
-            _ui.value = _ui.value.copy(selectedImdb = meta, imdbLoading = false)
+            if (_ui.value.selectedImdbForKey == item.uniqueKey) {
+                _ui.value = _ui.value.copy(selectedImdb = meta, imdbLoading = false)
+            }
         }
         seriesLoadJob?.cancel()
         seriesLoadJob = viewModelScope.launch {
@@ -1072,10 +1209,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun playEpisode(series: SeriesItem, ep: EpisodeItem) {
         val prov = providers[ep.serverId] ?: return
         val wasPlaying = player.state.value.isPlaying || _ui.value.previewingChannelKey != null
-        val epTitle = "${series.name} · S${ep.seasonNumber}E${ep.episodeNumber}"
+        val epTitle = "${series.name} · S%02dE%02d".format(ep.seasonNumber, ep.episodeNumber)
         playbackJob?.cancel()
         player.prepareLoading(epTitle, ep.title, isLive = false)
-        _ui.value = _ui.value.copy(seriesDetailsItem = null, previewingChannelKey = null, isFullscreen = true)
+        _ui.value = _ui.value.copy(
+            selectedSeries = series,
+            seriesDetailsItem = null,
+            previewingChannelKey = null,
+            playingMediaKind = "series",
+            playingVod = null,
+            playingSeries = series,
+            playingEpisode = ep,
+            isFullscreen = true
+        )
         playbackJob = viewModelScope.launch {
             try {
                 if (wasPlaying && prov.type == SourceType.STALKER) delay(300)
@@ -1096,29 +1242,69 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    // ==================== SUBTITLES ====================
+    // ==================== SUBTITLES (EXACT SEASON & EPISODE AWARE!) ====================
 
     fun openSubtitlesSearch(season: Int? = null, episode: Int? = null) {
-        val imdbId = _ui.value.selectedImdb?.imdbId ?: ""
-        val rawTitle = _ui.value.selectedVod?.originalName?.ifBlank { _ui.value.selectedVod?.name }
-            ?: _ui.value.selectedSeries?.originalName?.ifBlank { _ui.value.selectedSeries?.name }
-            ?: player.state.value.title
+        val st = _ui.value
+
+        var targetSeason = season
+        var targetEpisode = episode
+        if (targetSeason == null || targetEpisode == null) {
+            val ep = st.playingEpisode
+            if (st.playingMediaKind == "series" && ep != null) {
+                targetSeason = ep.seasonNumber
+                targetEpisode = ep.episodeNumber
+            } else {
+                val m = Regex("(?i)S(\\d{1,2})\\s*E(\\d{1,3})").find(player.state.value.title)
+                if (m != null) {
+                    targetSeason = m.groupValues[1].toIntOrNull()
+                    targetEpisode = m.groupValues[2].toIntOrNull()
+                }
+            }
+        }
+
+        val isSeriesSearch = targetSeason != null && targetEpisode != null && targetSeason > 0 && targetEpisode > 0
+
+        val targetKey: String
+        val rawTitle: String
+        if (isSeriesSearch) {
+            val ser = st.playingSeries ?: st.selectedSeries
+            targetKey = ser?.uniqueKey ?: ""
+            rawTitle = ser?.originalName?.ifBlank { ser.name }
+                ?: player.state.value.title.substringBefore(" · S").trim()
+        } else {
+            val mov = st.playingVod ?: st.selectedVod
+            targetKey = mov?.uniqueKey ?: ""
+            rawTitle = mov?.originalName?.ifBlank { mov.name }
+                ?: player.state.value.title
+        }
+
         val cleanTitle = imdbService.cleanMediaTitle(rawTitle)
+        val cachedImdbId = if (targetKey.isNotEmpty() && st.selectedImdbForKey == targetKey) {
+            st.selectedImdb?.imdbId ?: ""
+        } else ""
+
+        val contextHeader = if (isSeriesSearch) {
+            "$cleanTitle · S%02dE%02d".format(targetSeason, targetEpisode)
+        } else {
+            cleanTitle
+        }
 
         _ui.value = _ui.value.copy(
             showSubtitlesDialog = true,
+            subtitleHeaderContext = contextHeader,
             subtitlesLoading = true,
             subtitleResults = emptyList(),
             subtitleMessage = ""
         )
         viewModelScope.launch {
-            var resolvedId = imdbId
+            var resolvedId = cachedImdbId
             if (resolvedId.isBlank() && cleanTitle.isNotBlank()) {
-                val meta = runCatching { imdbService.lookup(cleanTitle, season != null) }.getOrNull()
+                val meta = runCatching { imdbService.lookup(cleanTitle, isSeriesSearch) }.getOrNull()
                 resolvedId = meta?.imdbId ?: ""
             }
             val list = runCatching {
-                subtitleService.search(resolvedId, cleanTitle, season, episode)
+                subtitleService.search(resolvedId, cleanTitle, targetSeason, targetEpisode)
             }.getOrDefault(emptyList())
             _ui.value = _ui.value.copy(subtitlesLoading = false, subtitleResults = list)
         }

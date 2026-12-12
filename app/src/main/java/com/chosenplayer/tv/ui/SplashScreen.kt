@@ -107,9 +107,9 @@ fun LaunchSplashScreen(onFinished: () -> Unit) {
             .background(
                 Brush.radialGradient(
                     colors = listOf(
-                        Color(0xFF283E52),
-                        Color(0xFF1A2A38),
-                        Color(0xFF0E1720)
+                        activeThemePreset.palette.splashTop,
+                        activeThemePreset.palette.splashMid,
+                        activeThemePreset.palette.splashEdge
                     ),
                     radius = 1100f
                 )

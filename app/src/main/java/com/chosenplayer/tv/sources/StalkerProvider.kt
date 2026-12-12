@@ -37,6 +37,8 @@ class StalkerProvider(
     private val vodCatMap = LinkedHashMap<String, String>()
     private val seriesCatMap = LinkedHashMap<String, String>()
     @Volatile private var cachedLive: List<ChannelItem> = emptyList()
+    private val knownVod = LinkedHashMap<String, VodItem>()
+    private val knownSeries = LinkedHashMap<String, SeriesItem>()
 
     companion object {
         private const val MAG_UA = "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3"
@@ -324,6 +326,23 @@ class StalkerProvider(
         return extra
     }
 
+    private fun matchesSearchTokens(name: String, origName: String, tokens: List<String>): Boolean {
+        if (tokens.isEmpty()) return true
+        val hay = "$name $origName".lowercase(Locale.ROOT)
+        return tokens.all { hay.contains(it) }
+    }
+
+    private fun relevanceScore(name: String, origName: String, qLower: String): Int {
+        val n = name.lowercase(Locale.ROOT)
+        val o = origName.lowercase(Locale.ROOT)
+        return when {
+            n == qLower || o == qLower -> 0
+            n.startsWith(qLower) || o.startsWith(qLower) -> 1
+            n.contains(qLower) || o.contains(qLower) -> 2
+            else -> 3
+        }
+    }
+
     override suspend fun getVodItems(categoryId: String, page: Int): Pair<List<VodItem>, Boolean> {
         val cat = categoryId.ifBlank { "*" }
         val collected = ArrayList<VodItem>()
@@ -335,7 +354,12 @@ class StalkerProvider(
             if (rows.isEmpty()) { hasMore = false; break }
             val total = (js as? JSONObject)?.optInt("total_items", 0) ?: 0
             for (r in rows) {
-                mapVod(r)?.let { if (seen.add(it.id)) collected.add(it) }
+                mapVod(r)?.let {
+                    if (seen.add(it.id)) {
+                        collected.add(it)
+                        synchronized(knownVod) { knownVod[it.id] = it }
+                    }
+                }
             }
             hasMore = total == 0 || p * 14 < total
             if (!hasMore) break
@@ -354,7 +378,12 @@ class StalkerProvider(
             if (rows.isEmpty()) { hasMore = false; break }
             val total = (js as? JSONObject)?.optInt("total_items", 0) ?: 0
             for (r in rows) {
-                mapSeries(r)?.let { if (seen.add(it.id)) collected.add(it) }
+                mapSeries(r)?.let {
+                    if (seen.add(it.id)) {
+                        collected.add(it)
+                        synchronized(knownSeries) { knownSeries[it.id] = it }
+                    }
+                }
             }
             hasMore = total == 0 || p * 14 < total
             if (!hasMore) break
@@ -363,25 +392,148 @@ class StalkerProvider(
     }
 
     override suspend fun searchVod(query: String): List<VodItem> {
+        val q = query.trim()
+        if (q.length < 2) return emptyList()
+        val qLower = q.lowercase(Locale.ROOT)
+        val tokens = qLower.split(Regex("\s+")).filter { it.isNotEmpty() }
         val out = ArrayList<VodItem>()
         val seen = HashSet<String>()
-        for (page in 1..4) {
-            val rows = extractArray(callJs("vod", "get_ordered_list", "category" to "*", "search" to query, "p" to page.toString(), "sortby" to "added"))
-            if (rows.isEmpty()) break
-            for (r in rows) mapVod(r)?.let { if (seen.add(it.id)) out.add(it) }
+
+        for (catParam in listOf("*", "0")) {
+            for (page in 1..4) {
+                val rows = runCatching {
+                    extractArray(callJs("vod", "get_ordered_list", "category" to catParam, "search" to q, "p" to page.toString(), "sortby" to "added"))
+                }.getOrDefault(emptyList())
+                if (rows.isEmpty()) break
+                var matchedOnPage = 0
+                for (r in rows) {
+                    val item = mapVod(r) ?: continue
+                    synchronized(knownVod) { knownVod[item.id] = item }
+                    if (matchesSearchTokens(item.name, item.originalName, tokens)) {
+                        matchedOnPage++
+                        if (seen.add(item.id)) out.add(item)
+                    }
+                }
+                if (matchedOnPage == 0) break
+            }
+            if (out.isNotEmpty()) break
         }
-        return out
+
+        // Merge any cached local matches
+        val cachedMatches = synchronized(knownVod) {
+            knownVod.values.filter { matchesSearchTokens(it.name, it.originalName, tokens) }
+        }
+        for (item in cachedMatches) {
+            if (seen.add(item.id)) out.add(item)
+        }
+
+        return out.sortedWith(compareBy<VodItem> { relevanceScore(it.name, it.originalName, qLower) }.thenBy { it.name.lowercase(Locale.ROOT) })
+            .take(150)
     }
 
     override suspend fun searchSeries(query: String): List<SeriesItem> {
+        val q = query.trim()
+        if (q.length < 2) return emptyList()
+        val qLower = q.lowercase(Locale.ROOT)
+        val tokens = qLower.split(Regex("\s+")).filter { it.isNotEmpty() }
         val out = ArrayList<SeriesItem>()
         val seen = HashSet<String>()
-        for (page in 1..4) {
-            val rows = extractArray(callJs("series", "get_ordered_list", "category" to "*", "search" to query, "p" to page.toString(), "sortby" to "added"))
-            if (rows.isEmpty()) break
-            for (r in rows) mapSeries(r)?.let { if (seen.add(it.id)) out.add(it) }
+
+        // Path 1: Standard Stalker series search with both "*" and "0" category params + strict token verification
+        for (catParam in listOf("*", "0")) {
+            for (page in 1..4) {
+                val rows = runCatching {
+                    extractArray(
+                        callJs(
+                            "series", "get_ordered_list",
+                            "category" to catParam,
+                            "search" to q,
+                            "p" to page.toString(),
+                            "sortby" to "added"
+                        )
+                    )
+                }.getOrDefault(emptyList())
+                if (rows.isEmpty()) break
+                var matchedOnPage = 0
+                for (r in rows) {
+                    val item = mapSeries(r) ?: continue
+                    synchronized(knownSeries) { knownSeries[item.id] = item }
+                    if (matchesSearchTokens(item.name, item.originalName, tokens)) {
+                        matchedOnPage++
+                        if (seen.add(item.id)) out.add(item)
+                    }
+                }
+                if (matchedOnPage == 0) break
+            }
+            if (out.isNotEmpty()) break
         }
-        return out
+
+        // Path 2: Ministra v5+ portals that require explicit movie_id=0 / season_id=0 / episode_id=0 for series search
+        if (out.isEmpty()) {
+            for (catParam in listOf("*", "0")) {
+                for (page in 1..3) {
+                    val rows = runCatching {
+                        extractArray(
+                            callJs(
+                                "series", "get_ordered_list",
+                                "category" to catParam,
+                                "movie_id" to "0",
+                                "season_id" to "0",
+                                "episode_id" to "0",
+                                "search" to q,
+                                "p" to page.toString(),
+                                "sortby" to "added"
+                            )
+                        )
+                    }.getOrDefault(emptyList())
+                    if (rows.isEmpty()) break
+                    var matchedOnPage = 0
+                    for (r in rows) {
+                        val item = mapSeries(r) ?: continue
+                        synchronized(knownSeries) { knownSeries[item.id] = item }
+                        if (matchesSearchTokens(item.name, item.originalName, tokens)) {
+                            matchedOnPage++
+                            if (seen.add(item.id)) out.add(item)
+                        }
+                    }
+                    if (matchedOnPage == 0) break
+                }
+                if (out.isNotEmpty()) break
+            }
+        }
+
+        // Path 3: Portals that host series inside type=vod with is_series=1
+        if (out.isEmpty()) {
+            for (page in 1..3) {
+                val rows = runCatching {
+                    extractArray(callJs("vod", "get_ordered_list", "category" to "*", "search" to q, "p" to page.toString(), "sortby" to "added"))
+                }.getOrDefault(emptyList())
+                if (rows.isEmpty()) break
+                var matchedOnPage = 0
+                for (r in rows) {
+                    val isSer = r.optString("is_series", "0") == "1" || r.optInt("is_series", 0) == 1
+                    if (!isSer) continue
+                    val item = mapSeries(r) ?: continue
+                    synchronized(knownSeries) { knownSeries[item.id] = item }
+                    if (matchesSearchTokens(item.name, item.originalName, tokens)) {
+                        matchedOnPage++
+                        if (seen.add(item.id)) out.add(item)
+                    }
+                }
+                if (matchedOnPage == 0) break
+            }
+        }
+
+        // Path 4: Merge any matches from locally cached series
+        val cachedMatches = synchronized(knownSeries) {
+            knownSeries.values.filter { matchesSearchTokens(it.name, it.originalName, tokens) }
+        }
+        for (item in cachedMatches) {
+            if (seen.add(item.id)) out.add(item)
+        }
+
+        return out.sortedWith(compareBy<SeriesItem> { relevanceScore(it.name, it.originalName, qLower) }.thenBy { it.name.lowercase(Locale.ROOT) })
+            .take(150)
     }
 
     override suspend fun getSeasons(series: SeriesItem): List<SeasonItem> {

@@ -17,6 +17,7 @@ import java.util.zip.ZipInputStream
 
 class SubtitleService(private val filesDir: File) {
     private val subsDir = File(filesDir, "subtitles").apply { mkdirs() }
+    private val seTagRegex = Regex("""(?i)(?:S(\d{1,2})\s*[._\- ]?\s*E(\d{1,3})|\b(\d{1,2})x(\d{1,3})\b)""")
 
     private fun normalizeImdbId(raw: String): String {
         val s = raw.trim()
@@ -41,6 +42,30 @@ class SubtitleService(private val filesDir: File) {
         }
     }
 
+    // Strict check: if text contains any SxxEyy / NxNN marker, at least one marker MUST equal target (season, episode)
+    private fun titleMatchesEpisode(title: String, targetSeason: Int, targetEpisode: Int): Boolean {
+        val matches = seTagRegex.findAll(title).toList()
+        if (matches.isEmpty()) return true
+        return matches.any { m ->
+            val s = (m.groupValues[1].ifEmpty { m.groupValues[3] }).toIntOrNull()
+            val e = (m.groupValues[2].ifEmpty { m.groupValues[4] }).toIntOrNull()
+            s == targetSeason && e == targetEpisode
+        }
+    }
+
+    private fun rowMatchesEpisode(row: JSONObject, versionTitle: String, targetSeason: Int, targetEpisode: Int): Boolean {
+        // 1. Check explicit JSON fields if the server provided them
+        val rowSeason = row.optString("season", row.optString("season_number", "")).trim().toIntOrNull()
+        val rowEpisode = row.optString("episode", row.optString("episode_number", "")).trim().toIntOrNull()
+        if (rowSeason != null && rowSeason > 0 && rowSeason != targetSeason) return false
+        if (rowEpisode != null && rowEpisode > 0 && rowEpisode != targetEpisode) return false
+
+        // 2. Check SxxEyy / NxNN tags in the release name
+        if (!titleMatchesEpisode(versionTitle, targetSeason, targetEpisode)) return false
+
+        return true
+    }
+
     suspend fun search(
         imdbId: String,
         queryTitle: String = "",
@@ -48,9 +73,10 @@ class SubtitleService(private val filesDir: File) {
         episode: Int? = null
     ): List<SubtitleItem> = withContext(Dispatchers.IO) {
         val isSeries = season != null && episode != null && season > 0 && episode > 0
+        val targetSeason = season ?: 0
+        val targetEpisode = episode ?: 0
         var resolvedImdb = normalizeImdbId(imdbId)
 
-        // If IMDb ID is missing, try Wizdom autocomplete by movie/series title (just like PC v5.2!)
         if (resolvedImdb.isEmpty() && queryTitle.trim().length >= 2) {
             val qEnc = URLEncoder.encode(queryTitle.trim(), "UTF-8")
             val acRaw = getStringSafe("https://wizdom.xyz/api/search?action=autocomplete&search=$qEnc").trim()
@@ -68,14 +94,13 @@ class SubtitleService(private val filesDir: File) {
 
         if (resolvedImdb.isEmpty()) return@withContext emptyList()
 
-        val wizdomResults = searchWizdom(resolvedImdb, isSeries, season ?: 0, episode ?: 0)
+        val wizdomResults = searchWizdom(resolvedImdb, isSeries, targetSeason, targetEpisode)
         val osResults = ArrayList<SubtitleItem>()
-        osResults.addAll(searchOpenSubtitles("https://opensubtitles-v3.strem.io", "OpenSubtitles v3", resolvedImdb, isSeries, season ?: 0, episode ?: 0))
+        osResults.addAll(searchOpenSubtitles("https://opensubtitles-v3.strem.io", "OpenSubtitles v3", resolvedImdb, isSeries, targetSeason, targetEpisode))
         if (osResults.isEmpty()) {
-            osResults.addAll(searchOpenSubtitles("https://opensubtitles.strem.io", "OpenSubtitles", resolvedImdb, isSeries, season ?: 0, episode ?: 0))
+            osResults.addAll(searchOpenSubtitles("https://opensubtitles.strem.io", "OpenSubtitles", resolvedImdb, isSeries, targetSeason, targetEpisode))
         }
 
-        // Put Wizdom (IL) Hebrew subtitles FIRST, then OpenSubtitles Hebrew, then English, then others
         val merged = ArrayList<SubtitleItem>(wizdomResults.size + osResults.size)
         val seen = HashSet<String>()
         for (item in wizdomResults) {
@@ -91,10 +116,14 @@ class SubtitleService(private val filesDir: File) {
         val out = ArrayList<SubtitleItem>()
         val imdbEnc = URLEncoder.encode(imdbId, "UTF-8")
         val urls = ArrayList<String>()
-        var byId = "https://wizdom.xyz/api/search?action=by_id&imdb=$imdbEnc"
-        if (isSeries) byId += "&season=$season&episode=$episode"
-        urls.add(byId)
-        urls.add("https://json.wizdom.xyz/$imdbEnc.json")
+        if (isSeries) {
+            // For series, prefer json.wizdom.xyz (cleanly keyed by [season][episode]) AND by_id with season/episode
+            urls.add("https://json.wizdom.xyz/$imdbEnc.json")
+            urls.add("https://wizdom.xyz/api/search?action=by_id&imdb=$imdbEnc&season=$season&episode=$episode")
+        } else {
+            urls.add("https://wizdom.xyz/api/search?action=by_id&imdb=$imdbEnc")
+            urls.add("https://json.wizdom.xyz/$imdbEnc.json")
+        }
 
         for (url in urls) {
             val raw = getStringSafe(url).trim()
@@ -110,8 +139,15 @@ class SubtitleService(private val filesDir: File) {
                     .ifBlank { row.optString("name", "") }
                     .ifBlank { "Wizdom Hebrew #$subId" }
                     .trim()
+
+                // Strictly reject rows belonging to other episodes when searching for a specific series episode!
+                if (isSeries && !rowMatchesEpisode(row, version, season, episode)) continue
+
                 val score = row.optString("score", "").trim()
-                val label = if (score.isNotEmpty() && score != "0") "$version  (★$score)" else version
+                val epTag = if (isSeries) "S%02dE%02d · ".format(season, episode) else ""
+                val label = (if (version.contains("S%02dE%02d".format(season, episode), ignoreCase = true)) version else "$epTag$version") +
+                    if (score.isNotEmpty() && score != "0") "  (★$score)" else ""
+
                 out.add(
                     SubtitleItem(
                         id = "wiz_$subId",
@@ -142,13 +178,30 @@ class SubtitleService(private val filesDir: File) {
                     }
                     is JSONObject -> {
                         if (isSeries && season > 0 && episode > 0) {
-                            val seasonObj = subsObj.optJSONObject(season.toString())
-                            val epArr = seasonObj?.optJSONArray(episode.toString())
-                            if (epArr != null) {
-                                for (i in 0 until epArr.length()) epArr.optJSONObject(i)?.let { rows.add(it) }
+                            // Try both unpadded ("1") and zero-padded ("01") season & episode keys
+                            val seasonKeys = listOf(season.toString(), "%02d".format(season))
+                            val epKeys = listOf(episode.toString(), "%02d".format(episode))
+                            var seasonObj: JSONObject? = null
+                            for (sk in seasonKeys) {
+                                seasonObj = subsObj.optJSONObject(sk)
+                                if (seasonObj != null) break
                             }
-                        } else {
-                            // Flatten any movie subs stored inside keyed object
+                            if (seasonObj != null) {
+                                for (ek in epKeys) {
+                                    val epArr = seasonObj.optJSONArray(ek)
+                                    if (epArr != null) {
+                                        for (i in 0 until epArr.length()) epArr.optJSONObject(i)?.let { rows.add(it) }
+                                        break
+                                    }
+                                    val epSingle = seasonObj.optJSONObject(ek)
+                                    if (epSingle != null) {
+                                        rows.add(epSingle)
+                                        break
+                                    }
+                                }
+                            }
+                            // IMPORTANT: Never flatten all seasons/episodes if target episode isn't found!
+                        } else if (!isSeries) {
                             val keys = subsObj.keys()
                             while (keys.hasNext()) {
                                 val k = keys.next()
@@ -190,10 +243,11 @@ class SubtitleService(private val filesDir: File) {
                     rawLang.startsWith("eng", true) || rawLang.equals("en", true) -> "en"
                     else -> rawLang.lowercase(Locale.ROOT)
                 }
+                val epTag = if (isSeries) "S%02dE%02d · ".format(season, episode) else ""
                 temp.add(
                     SubtitleItem(
                         id = "os_${sourceLabel}_$id",
-                        title = "$sourceLabel (${normLang.uppercase(Locale.ROOT)}) #$id",
+                        title = "${epTag}$sourceLabel (${normLang.uppercase(Locale.ROOT)}) #$id",
                         language = normLang,
                         source = sourceLabel,
                         downloadUrl = dl,

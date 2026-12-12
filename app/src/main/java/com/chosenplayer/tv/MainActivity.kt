@@ -36,7 +36,7 @@ class MainActivity : ComponentActivity() {
             }
 
             CompositionLocalProvider(LocalLayoutDirection provides layoutDir) {
-                ChosenPlayerTheme {
+                ChosenPlayerTheme(themeId = state.themeId) {
                     ChosenPlayerAppRoot(
                         vm = viewModel,
                         onConfirmExit = { finish() }

@@ -68,7 +68,7 @@ fun TvFocusCardStateful(
     onFocused: (() -> Unit)? = null,
     selected: Boolean = false,
     containerColor: Color = NavySurface,
-    focusedContainerColor: Color = Color(0xFF4B6B85),
+    focusedContainerColor: Color = FocusBg,
     cornerRadius: Dp = 12.dp,
     focusedScale: Float = 1.03f,
     content: @Composable BoxScope.(isFocused: Boolean) -> Unit
@@ -108,11 +108,11 @@ fun TvFocusCardStateful(
         modifier = cardMod,
         shape = ClickableSurfaceDefaults.shape(shape = shape, focusedShape = shape),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = if (selected) Color(0xFF21626E) else containerColor,
+            containerColor = if (selected) SelectedBg else containerColor,
             contentColor = TextPrimary,
             focusedContainerColor = focusedContainerColor,
             focusedContentColor = Color.White,
-            pressedContainerColor = Color(0xFF567996),
+            pressedContainerColor = PressedBg,
             pressedContentColor = Color.White
         ),
         border = ClickableSurfaceDefaults.border(
@@ -140,7 +140,7 @@ fun TvFocusCard(
     onFocused: (() -> Unit)? = null,
     selected: Boolean = false,
     containerColor: Color = NavySurface,
-    focusedContainerColor: Color = Color(0xFF4B6B85),
+    focusedContainerColor: Color = FocusBg,
     cornerRadius: Dp = 12.dp,
     focusedScale: Float = 1.03f,
     content: @Composable BoxScope.() -> Unit

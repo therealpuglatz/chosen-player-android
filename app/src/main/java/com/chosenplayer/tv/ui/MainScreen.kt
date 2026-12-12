@@ -113,6 +113,7 @@ fun ChosenPlayerAppRoot(
                         state = state,
                         recState = recState,
                         onStopRecording = { vm.stopRecording() },
+                        onOpenThemes = { vm.openThemesDialog() },
                         onToggleLanguage = {
                             vm.setLanguage(if (state.language == "he") "en" else "he")
                         }
@@ -204,6 +205,16 @@ fun ChosenPlayerAppRoot(
         }
     }
 
+    // Themes Selector Dialog
+    if (state.showThemesDialog) {
+        ThemesDialog(
+            currentThemeId = state.themeId,
+            lang = lang,
+            onSelectTheme = { vm.setTheme(it) },
+            onDismiss = { vm.closeThemesDialog() }
+        )
+    }
+
     // Exit Confirmation Dialog (Fix #3)
     if (state.showExitDialog) {
         ExitConfirmDialog(
@@ -283,6 +294,7 @@ fun ChosenPlayerAppRoot(
 
     if (state.showSubtitlesDialog) {
         SubtitlesSearchDialog(
+            headerContext = state.subtitleHeaderContext,
             loading = state.subtitlesLoading,
             results = state.subtitleResults,
             message = state.subtitleMessage,
@@ -441,6 +453,7 @@ private fun TopHeaderStrip(
     state: AppUiState,
     recState: ActiveRecordingState,
     onStopRecording: () -> Unit,
+    onOpenThemes: () -> Unit,
     onToggleLanguage: () -> Unit
 ) {
     Row(
@@ -487,6 +500,12 @@ private fun TopHeaderStrip(
                     onClick = onStopRecording
                 )
             }
+            TvActionButton(
+                text = Loc.t("Themes", state.language),
+                icon = Icons.Default.Palette,
+                accentColor = NavySurface,
+                onClick = onOpenThemes
+            )
             TvActionButton(
                 text = if (state.language == "he") "🌐 עברית" else "🌐 English",
                 accentColor = NavySurface,
@@ -882,7 +901,7 @@ private fun LiveTvWorkspace(
                                 .weight(1f)
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(12.dp))
-                                .background(if (epgFocused) Color(0xFF283E50) else Color(0xFF223342))
+                                .background(if (epgFocused) EpgPanelFocusedBg else EpgPanelBg)
                                 .border(
                                     width = if (epgFocused) 2.8.dp else 1.5.dp,
                                     color = if (epgFocused) RoyalGold else RoyalGold.copy(alpha = 0.45f),
@@ -1174,22 +1193,30 @@ private fun VodWorkspace(vm: AppViewModel, state: AppUiState) {
             )
         }
 
-        // Fix #9: Instant Autocomplete Suggestions strip (appears after 2+ typed characters!)
-        if (state.vodSuggestions.isNotEmpty() && state.vodSearchQuery.trim().length >= 2) {
+        if (state.vodSearchQuery.trim().length >= 2 && (state.vodSuggestions.isNotEmpty() || state.vodSearching)) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(NavyPanel, RoundedCornerShape(12.dp))
-                    .border(1.dp, RoyalGold.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+                    .border(1.dp, RoyalGold.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
                     .padding(horizontal = 10.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Text(
-                    text = "${Loc.t("Suggestions", lang)} (${state.vodSuggestions.size})",
-                    color = RoyalGoldLight,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.ExtraBold
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = if (state.vodSearching && state.vodSuggestions.isEmpty()) Loc.t("Searching...", lang)
+                        else "${Loc.t("Suggestions", lang)} (${state.vodSuggestions.size})",
+                        color = RoyalGoldLight,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                    if (state.vodSearching) {
+                        CircularProgressIndicator(color = RoyalGold, modifier = Modifier.size(12.dp), strokeWidth = 1.8.dp)
+                    }
+                }
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     itemsIndexed(state.vodSuggestions, key = { idx, m -> "sug_${idx}_${m.uniqueKey}" }) { _, movie ->
                         TvFocusCardStateful(
@@ -1348,22 +1375,30 @@ private fun SeriesWorkspace(vm: AppViewModel, state: AppUiState) {
             )
         }
 
-        // Fix #9: Instant Autocomplete Suggestions strip for Series!
-        if (state.seriesSuggestions.isNotEmpty() && state.seriesSearchQuery.trim().length >= 2) {
+        if (state.seriesSearchQuery.trim().length >= 2 && (state.seriesSuggestions.isNotEmpty() || state.seriesSearching)) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(NavyPanel, RoundedCornerShape(12.dp))
-                    .border(1.dp, RoyalGold.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+                    .border(1.dp, RoyalGold.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
                     .padding(horizontal = 10.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Text(
-                    text = "${Loc.t("Suggestions", lang)} (${state.seriesSuggestions.size})",
-                    color = RoyalGoldLight,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.ExtraBold
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = if (state.seriesSearching && state.seriesSuggestions.isEmpty()) Loc.t("Searching...", lang)
+                        else "${Loc.t("Suggestions", lang)} (${state.seriesSuggestions.size})",
+                        color = RoyalGoldLight,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                    if (state.seriesSearching) {
+                        CircularProgressIndicator(color = RoyalGold, modifier = Modifier.size(12.dp), strokeWidth = 1.8.dp)
+                    }
+                }
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     itemsIndexed(state.seriesSuggestions, key = { idx, s -> "ssug_${idx}_${s.uniqueKey}" }) { _, series ->
                         TvFocusCardStateful(
@@ -1966,6 +2001,21 @@ private fun SettingsWorkspace(vm: AppViewModel, state: AppUiState) {
             .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        SettingsCard(title = Loc.t("Themes", lang)) {
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                itemsIndexed(AppThemePreset.entries, key = { idx, p -> "${idx}_${p.id}" }) { _, preset ->
+                    val isSel = preset.id.equals(state.themeId, ignoreCase = true)
+                    TvActionButton(
+                        text = preset.displayTitle(lang),
+                        icon = Icons.Default.Palette,
+                        accentColor = if (isSel) RoyalGold else NavySurface,
+                        contentColor = if (isSel) NavyDeep else Color.White,
+                        onClick = { vm.setTheme(preset.id) }
+                    )
+                }
+            }
+        }
+
         SettingsCard(title = Loc.t("Language", lang)) {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 TvActionButton(
