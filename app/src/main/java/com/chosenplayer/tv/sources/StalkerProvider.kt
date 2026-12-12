@@ -395,7 +395,7 @@ class StalkerProvider(
         val q = query.trim()
         if (q.length < 2) return emptyList()
         val qLower = q.lowercase(Locale.ROOT)
-        val tokens = qLower.split(Regex("\s+")).filter { it.isNotEmpty() }
+        val tokens = qLower.split(Regex("\\s+")).filter { it.isNotEmpty() }
         val out = ArrayList<VodItem>()
         val seen = HashSet<String>()
 
@@ -435,7 +435,7 @@ class StalkerProvider(
         val q = query.trim()
         if (q.length < 2) return emptyList()
         val qLower = q.lowercase(Locale.ROOT)
-        val tokens = qLower.split(Regex("\s+")).filter { it.isNotEmpty() }
+        val tokens = qLower.split(Regex("\\s+")).filter { it.isNotEmpty() }
         val out = ArrayList<SeriesItem>()
         val seen = HashSet<String>()
 
