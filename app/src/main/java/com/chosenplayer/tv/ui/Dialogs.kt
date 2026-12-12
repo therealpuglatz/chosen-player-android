@@ -1116,3 +1116,60 @@ fun CatchupArchiveDialog(
         }
     }
 }
+
+@Composable
+fun ExitConfirmDialog(
+    lang: String,
+    onConfirmExit: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val noFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        delay(60)
+        runCatching { noFocus.requestFocus() }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Column(
+            modifier = Modifier
+                .widthIn(min = 360.dp, max = 480.dp)
+                .background(NavyPanel, RoundedCornerShape(18.dp))
+                .border(2.dp, RoyalGold.copy(alpha = 0.85f), RoundedCornerShape(18.dp))
+                .padding(24.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                text = Loc.t("Exit App", lang),
+                color = RoyalGoldLight,
+                fontSize = 20.sp,
+                fontWeight = FontWeight.ExtraBold
+            )
+            Text(
+                text = Loc.t("Are you sure you want to exit Chosen Player?", lang),
+                color = Color.White,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Medium
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterHorizontally)
+            ) {
+                TvActionButton(
+                    text = Loc.t("No", lang),
+                    accentColor = TurqAccent,
+                    modifier = Modifier.focusRequester(noFocus),
+                    onClick = onDismiss
+                )
+                TvActionButton(
+                    text = Loc.t("Yes", lang),
+                    accentColor = DangerRed,
+                    onClick = onConfirmExit
+                )
+            }
+        }
+    }
+}

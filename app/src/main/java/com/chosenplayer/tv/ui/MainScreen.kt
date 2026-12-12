@@ -16,6 +16,7 @@ import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -55,6 +56,8 @@ import com.chosenplayer.tv.model.*
 import com.chosenplayer.tv.player.ActiveRecordingState
 import com.chosenplayer.tv.ui.components.TvActionButton
 import com.chosenplayer.tv.ui.components.TvFocusCard
+import com.chosenplayer.tv.ui.components.TvFocusCardStateful
+import com.chosenplayer.tv.ui.components.TvMarqueeText
 import com.chosenplayer.tv.ui.components.TvNavRailButton
 import com.chosenplayer.tv.ui.theme.*
 import kotlinx.coroutines.delay
@@ -65,7 +68,10 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 @Composable
-fun ChosenPlayerAppRoot(vm: AppViewModel) {
+fun ChosenPlayerAppRoot(
+    vm: AppViewModel,
+    onConfirmExit: () -> Unit
+) {
     val state by vm.ui.collectAsState()
     val pState by vm.player.state.collectAsState()
     val recState by vm.recorder.active.collectAsState()
@@ -78,8 +84,8 @@ fun ChosenPlayerAppRoot(vm: AppViewModel) {
     var previewBounds by remember { mutableStateOf<Rect?>(null) }
 
     Box(modifier = Modifier.fillMaxSize().background(if (state.isFullscreen) Color.Black else NavyMain)) {
-        // Layer 1: Main TV Workspace (only mounted when NOT fullscreen so it never steals D-Pad focus)
-        if (!state.isFullscreen) {
+        // Layer 1: Main TV Workspace (only mounted when NOT fullscreen and splash finished)
+        if (!state.isFullscreen && !state.showSplash) {
             val screenWidthDp = LocalConfiguration.current.screenWidthDp
             val isCompactPhone = screenWidthDp < 720
 
@@ -126,6 +132,7 @@ fun ChosenPlayerAppRoot(vm: AppViewModel) {
                             MainSection.LIVE_SPORTS -> LiveSportsWorkspace(vm = vm, state = state)
                             MainSection.VOD -> VodWorkspace(vm = vm, state = state)
                             MainSection.SERIES -> SeriesWorkspace(vm = vm, state = state)
+                            MainSection.RADIO -> RadioWorkspace(vm = vm, state = state)
                             MainSection.FAVORITES -> FavoritesWorkspace(vm = vm, state = state)
                             MainSection.RECORDINGS -> RecordingsWorkspace(vm = vm, recState = recState, files = recFiles, lang = lang)
                             MainSection.SERVERS -> ServersWorkspace(vm = vm, state = state)
@@ -136,16 +143,16 @@ fun ChosenPlayerAppRoot(vm: AppViewModel) {
             }
         }
 
-        // Layer 2: ONE SINGLE PERSISTENT ExoPlayerSurface (TextureView) — NEVER destroyed on Fullscreen toggle!
-        // Resizes smoothly in 0ms between Mini-Preview and Fullscreen with ZERO freeze or rebuffering!
-        val showMiniPreview = !state.isFullscreen &&
+        // Layer 2: ONE SINGLE PERSISTENT Hardware SurfaceView ExoPlayerSurface (0ms Fullscreen <-> Preview)
+        val showMiniPreview = !state.showSplash &&
+            !state.isFullscreen &&
             state.section == MainSection.LIVE_TV &&
             previewBounds != null &&
             (previewBounds?.width ?: 0f) > 20f &&
             (previewBounds?.height ?: 0f) > 20f
 
         val videoModifier = when {
-            state.isFullscreen -> Modifier.fillMaxSize()
+            state.isFullscreen && !state.showSplash -> Modifier.fillMaxSize()
             showMiniPreview -> {
                 val r = previewBounds!!
                 with(density) {
@@ -163,7 +170,6 @@ fun ChosenPlayerAppRoot(vm: AppViewModel) {
             modifier = videoModifier
         )
 
-        // Buffering spinner overlay on the mini-preview frame
         if (showMiniPreview && pState.isBuffering) {
             val r = previewBounds!!
             Box(
@@ -178,29 +184,33 @@ fun ChosenPlayerAppRoot(vm: AppViewModel) {
             }
         }
 
-        // Layer 3: Fullscreen OSD Controls drawn directly over the persistent video surface
-        if (state.isFullscreen) {
-            val selCh = state.selectedChannel
+        // Layer 3: Fullscreen Live TV Side Drawer + Clean Zap Banner + VOD/Series OSD
+        if (state.isFullscreen && !state.showSplash) {
             FullscreenControlsOverlay(
+                vm = vm,
+                appState = state,
                 chosenPlayer = vm.player,
                 recordingState = recState,
-                hasCatchup = selCh?.hasArchive == true,
                 lang = lang,
                 onExitFullscreen = { vm.setFullscreen(false) },
                 onZapChannel = { vm.zapChannel(it) },
-                onOpenSubtitles = { vm.openSubtitlesSearch() },
-                onToggleRecord = {
-                    if (recState.isRecording) vm.stopRecording()
-                    else if (selCh != null) vm.startRecordingChannel(selCh)
-                },
-                onOpenCatchup = {
-                    if (selCh != null) {
-                        vm.setFullscreen(false)
-                        vm.openCatchupForChannel(selCh)
-                    }
-                }
+                onOpenSubtitles = { vm.openSubtitlesSearch() }
             )
         }
+
+        // Layer 4: Animated Fullscreen Launch Splash Screen (Fix #11)
+        if (state.showSplash) {
+            LaunchSplashScreen(onFinished = { vm.dismissSplash() })
+        }
+    }
+
+    // Exit Confirmation Dialog (Fix #3)
+    if (state.showExitDialog) {
+        ExitConfirmDialog(
+            lang = lang,
+            onConfirmExit = onConfirmExit,
+            onDismiss = { vm.dismissExitDialog() }
+        )
     }
 
     // VOD IMDb Movie Details Modal
@@ -217,7 +227,7 @@ fun ChosenPlayerAppRoot(vm: AppViewModel) {
         )
     }
 
-    // Series Details, Seasons & Episodes Modal (Fix #4)
+    // Series Details, Seasons & Episodes Modal
     val seriesDetails = state.seriesDetailsItem
     if (seriesDetails != null) {
         SeriesDetailsDialog(
@@ -304,6 +314,9 @@ private fun NavigationSidebar(
 ) {
     val lang = state.language
     val onlineCount = state.servers.count { it.connected }
+    val activeSrv = state.servers.firstOrNull { it.profile.id == state.activeServerId && it.connected }
+        ?: state.servers.firstOrNull { it.connected }
+    val radioCount = activeSrv?.radioChannels?.size ?: 0
     val updateBadge = if (state.updateInfo?.hasUpdate == true) "NEW" else null
 
     Column(
@@ -314,7 +327,7 @@ private fun NavigationSidebar(
             .border(1.dp, NavyBorder.copy(alpha = 0.75f))
             .padding(horizontal = 10.dp, vertical = 12.dp)
             .verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(3.dp)
+        verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
         Row(
             modifier = Modifier
@@ -346,7 +359,7 @@ private fun NavigationSidebar(
             }
         }
 
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(6.dp))
 
         TvNavRailButton(
             label = Loc.t("Live TV", lang),
@@ -372,6 +385,14 @@ private fun NavigationSidebar(
             selected = state.section == MainSection.SERIES,
             onClick = { onSelectSection(MainSection.SERIES) }
         )
+        // Fix #4: Radio section right in the left sidebar!
+        TvNavRailButton(
+            label = Loc.t("Radio", lang),
+            icon = Icons.Default.Radio,
+            selected = state.section == MainSection.RADIO,
+            badge = radioCount.takeIf { it > 0 }?.toString(),
+            onClick = { onSelectSection(MainSection.RADIO) }
+        )
         TvNavRailButton(
             label = Loc.t("Favorites", lang),
             icon = Icons.Default.Star,
@@ -394,9 +415,9 @@ private fun NavigationSidebar(
             onClick = { onSelectSection(MainSection.SERVERS) }
         )
 
-        Spacer(modifier = Modifier.height(10.dp))
+        Spacer(modifier = Modifier.height(8.dp))
         HorizontalDivider(color = NavyBorder.copy(alpha = 0.7f))
-        Spacer(modifier = Modifier.height(6.dp))
+        Spacer(modifier = Modifier.height(4.dp))
 
         TvNavRailButton(
             label = Loc.t("Settings", lang),
@@ -410,7 +431,7 @@ private fun NavigationSidebar(
             text = "Android TV · v${BuildConfig.VERSION_NAME}",
             color = TextMuted,
             fontSize = 10.sp,
-            modifier = Modifier.padding(start = 10.dp, top = 6.dp)
+            modifier = Modifier.padding(start = 10.dp, top = 4.dp)
         )
     }
 }
@@ -475,7 +496,7 @@ private fun TopHeaderStrip(
     }
 }
 
-// ==================== 1. LIVE TV WORKSPACE ====================
+// ==================== 1. LIVE TV WORKSPACE (FIX #2 INSTANT CATEGORY FOCUS + FIX #5 MARQUEE) ====================
 
 @Composable
 private fun LiveTvWorkspace(
@@ -535,7 +556,6 @@ private fun LiveTvWorkspace(
         }
     }
 
-    // When switching country/category (Fix #5), scroll channel list straight back to top
     LaunchedEffect(state.categorySwitchNonce) {
         if (state.categorySwitchNonce > 0) {
             channelListState.scrollToItem(0)
@@ -543,7 +563,6 @@ private fun LiveTvWorkspace(
     }
 
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        // Server Switcher + Global Live Channel Search Bar
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -587,11 +606,11 @@ private fun LiveTvWorkspace(
             }
         }
 
-        // Main 3-Pane TV Layout: Categories | Channels | Mini-Preview Slot + Scrollable Bottom-Right EPG
         Row(
             modifier = Modifier.weight(1f).fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            // Left Categories Column — Fix #2: Instant preview on focus without pressing OK!
             if (!isCompact) {
                 LazyColumn(
                     state = catListState,
@@ -604,32 +623,32 @@ private fun LiveTvWorkspace(
                     verticalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
                     item(key = "cat_all") {
-                        TvFocusCard(
+                        TvFocusCardStateful(
                             onClick = { vm.selectCategory("*") },
+                            onFocused = { vm.onCategoryFocused("*") },
                             selected = state.selectedCategoryId == "*" && state.liveSearchQuery.isBlank(),
                             modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(
+                        ) { focused ->
+                            TvMarqueeText(
                                 text = "${Loc.t("All Categories", lang)} (${activeServer.liveChannels.size})",
+                                isFocused = focused,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp)
                             )
                         }
                     }
                     itemsIndexed(activeServer.liveCategories, key = { idx, c -> "${idx}_${c.id}" }) { _, cat ->
-                        TvFocusCard(
+                        TvFocusCardStateful(
                             onClick = { vm.selectCategory(cat.id) },
+                            onFocused = { vm.onCategoryFocused(cat.id) },
                             selected = state.selectedCategoryId == cat.id && state.liveSearchQuery.isBlank(),
                             modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(
+                        ) { focused ->
+                            TvMarqueeText(
                                 text = cat.name,
+                                isFocused = focused,
                                 fontSize = 13.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp)
                             )
                         }
@@ -637,7 +656,7 @@ private fun LiveTvWorkspace(
                 }
             }
 
-            // Center Channels List
+            // Center Channels List — Fix #5: Marquee scrolling on long channel names when focused!
             Column(
                 modifier = Modifier
                     .weight(1.0f)
@@ -695,13 +714,13 @@ private fun LiveTvWorkspace(
                                 Modifier.fillMaxWidth()
                             }
 
-                            TvFocusCard(
+                            TvFocusCardStateful(
                                 onClick = { vm.onChannelClickedInLiveList(ch, isCompact) },
                                 onLongClick = { vm.openChannelContextMenu(ch) },
                                 onFocused = { vm.onChannelFocused(ch) },
                                 selected = isPreviewing || isSelected,
                                 modifier = cardModifier
-                            ) {
+                            ) { focused ->
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -728,12 +747,11 @@ private fun LiveTvWorkspace(
                                             if (isPreviewing) {
                                                 Text("▶", color = RoyalGold, fontSize = 12.sp, fontWeight = FontWeight.Black)
                                             }
-                                            Text(
+                                            TvMarqueeText(
                                                 text = ch.name,
+                                                isFocused = focused,
                                                 fontSize = 14.sp,
                                                 fontWeight = FontWeight.Bold,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
                                                 modifier = Modifier.weight(1f, fill = false)
                                             )
                                             if (isRec) {
@@ -777,7 +795,7 @@ private fun LiveTvWorkspace(
                 }
             }
 
-            // Right Pane: Mini-Preview Slot + D-Pad Focusable & Scrollable Bottom-Right EPG Box (Fix #1 & #3)
+            // Right Pane: Mini-Preview Slot + D-Pad Focusable & Scrollable Bottom-Right EPG Box
             if (!isCompact) {
                 val sel = state.selectedChannel ?: channels.firstOrNull()
                 val selEpg = remember(sel?.uniqueKey, state.epgRevision) {
@@ -791,7 +809,6 @@ private fun LiveTvWorkspace(
                 val epgScope = rememberCoroutineScope()
                 var epgFocused by remember { mutableStateOf(false) }
 
-                // Reset EPG scroll position to top whenever highlighted channel changes
                 LaunchedEffect(sel?.uniqueKey) {
                     epgScrollState.scrollTo(0)
                 }
@@ -805,7 +822,6 @@ private fun LiveTvWorkspace(
                         .padding(10.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    // Placeholder slot for the ONE persistent ExoPlayerSurface at root (reports exact screen coords)
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -861,7 +877,6 @@ private fun LiveTvWorkspace(
                             )
                         }
 
-                        // Fix #1: D-Pad Focusable & Scrollable Bottom-Right EPG Box!
                         Column(
                             modifier = Modifier
                                 .weight(1f)
@@ -1056,11 +1071,11 @@ private fun LiveSportsWorkspace(vm: AppViewModel, state: AppUiState) {
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 itemsIndexed(filtered, key = { idx, r -> "${idx}_${r.channel.uniqueKey}" }) { _, row ->
-                    TvFocusCard(
+                    TvFocusCardStateful(
                         onClick = { vm.playChannel(row.channel, goFullscreen = true) },
                         onLongClick = { vm.openChannelContextMenu(row.channel) },
                         modifier = Modifier.fillMaxWidth()
-                    ) {
+                    ) { focused ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1076,18 +1091,22 @@ private fun LiveSportsWorkspace(vm: AppViewModel, state: AppUiState) {
                                 modifier = Modifier.width(34.dp)
                             )
                             Column(modifier = Modifier.weight(1f)) {
-                                Text(row.channel.name, fontWeight = FontWeight.Bold, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                TvMarqueeText(
+                                    text = row.channel.name,
+                                    isFocused = focused,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 15.sp
+                                )
                                 Text(row.serverName, color = TextMuted, fontSize = 11.sp)
                             }
                             Column(modifier = Modifier.weight(1.6f)) {
                                 if (row.current != null) {
-                                    Text(
+                                    TvMarqueeText(
                                         text = "● ${row.current.title}",
+                                        isFocused = focused,
                                         color = TurqBright,
                                         fontWeight = FontWeight.Bold,
-                                        fontSize = 14.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                                        fontSize = 14.sp
                                     )
                                     Text(
                                         text = "${timeFmt.format(Date(row.current.startUtcMs))} – ${timeFmt.format(Date(row.current.endUtcMs))}",
@@ -1107,7 +1126,7 @@ private fun LiveSportsWorkspace(vm: AppViewModel, state: AppUiState) {
     }
 }
 
-// ==================== 3. VOD (MOVIES) ====================
+// ==================== 3. VOD (MOVIES) + FIX #9 LIVE AUTOCOMPLETE SUGGESTIONS ====================
 
 @Composable
 private fun VodWorkspace(vm: AppViewModel, state: AppUiState) {
@@ -1119,8 +1138,6 @@ private fun VodWorkspace(vm: AppViewModel, state: AppUiState) {
         return
     }
 
-    var searchInput by remember { mutableStateOf(state.vodSearchQuery) }
-
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1128,8 +1145,8 @@ private fun VodWorkspace(vm: AppViewModel, state: AppUiState) {
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             OutlinedTextField(
-                value = searchInput,
-                onValueChange = { searchInput = it },
+                value = state.vodSearchQuery,
+                onValueChange = { vm.onVodSearchQueryChanged(it) },
                 placeholder = { Text(Loc.t("Search movies...", lang), color = TextMuted, fontSize = 13.sp) },
                 leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = RoyalGold) },
                 singleLine = true,
@@ -1141,12 +1158,75 @@ private fun VodWorkspace(vm: AppViewModel, state: AppUiState) {
                 ),
                 modifier = Modifier.weight(1f).height(52.dp)
             )
+            if (state.vodSearchQuery.isNotEmpty()) {
+                TvActionButton(
+                    text = Loc.t("Clear", lang),
+                    icon = Icons.Default.Close,
+                    accentColor = NavySurface,
+                    onClick = { vm.onVodSearchQueryChanged("") }
+                )
+            }
             TvActionButton(
                 text = Loc.t("Search", lang),
                 accentColor = RoyalGold,
                 contentColor = NavyDeep,
-                onClick = { vm.loadVod(state.vodCategoryId, searchInput) }
+                onClick = { vm.loadVod(state.vodCategoryId, state.vodSearchQuery) }
             )
+        }
+
+        // Fix #9: Instant Autocomplete Suggestions strip (appears after 2+ typed characters!)
+        if (state.vodSuggestions.isNotEmpty() && state.vodSearchQuery.trim().length >= 2) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(NavyPanel, RoundedCornerShape(12.dp))
+                    .border(1.dp, RoyalGold.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "${Loc.t("Suggestions", lang)} (${state.vodSuggestions.size})",
+                    color = RoyalGoldLight,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.ExtraBold
+                )
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    itemsIndexed(state.vodSuggestions, key = { idx, m -> "sug_${idx}_${m.uniqueKey}" }) { _, movie ->
+                        TvFocusCardStateful(
+                            onClick = { vm.openVodDetails(movie) },
+                            modifier = Modifier.width(210.dp)
+                        ) { focused ->
+                            Row(
+                                modifier = Modifier.padding(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                AsyncImage(
+                                    model = movie.posterUrl,
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .size(36.dp, 50.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(NavyDeep)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    TvMarqueeText(
+                                        text = movie.name,
+                                        isFocused = focused,
+                                        color = Color.White,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    if (movie.rating.isNotBlank()) {
+                                        Text("★ ${movie.rating}", color = RoyalGold, fontSize = 10.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         if (activeServer.vodCategories.isNotEmpty()) {
@@ -1155,14 +1235,14 @@ private fun VodWorkspace(vm: AppViewModel, state: AppUiState) {
                     TvActionButton(
                         text = Loc.t("All Categories", lang),
                         accentColor = if (state.vodCategoryId == "*") TurqAccent else NavySurface,
-                        onClick = { searchInput = ""; vm.loadVod("*", "") }
+                        onClick = { vm.loadVod("*", "") }
                     )
                 }
                 itemsIndexed(activeServer.vodCategories, key = { idx, c -> "${idx}_${c.id}" }) { _, cat ->
                     TvActionButton(
                         text = cat.name,
                         accentColor = if (state.vodCategoryId == cat.id) TurqAccent else NavySurface,
-                        onClick = { searchInput = ""; vm.loadVod(cat.id, "") }
+                        onClick = { vm.loadVod(cat.id, "") }
                     )
                 }
             }
@@ -1220,7 +1300,7 @@ private fun VodWorkspace(vm: AppViewModel, state: AppUiState) {
     }
 }
 
-// ==================== 4. SERIES WORKSPACE (CLICKS OPEN SERIES DETAILS & EPISODE PICKER MODAL!) ====================
+// ==================== 4. SERIES + FIX #9 LIVE AUTOCOMPLETE SUGGESTIONS ====================
 
 @Composable
 private fun SeriesWorkspace(vm: AppViewModel, state: AppUiState) {
@@ -1232,8 +1312,6 @@ private fun SeriesWorkspace(vm: AppViewModel, state: AppUiState) {
         return
     }
 
-    var searchInput by remember { mutableStateOf(state.seriesSearchQuery) }
-
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1241,8 +1319,8 @@ private fun SeriesWorkspace(vm: AppViewModel, state: AppUiState) {
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             OutlinedTextField(
-                value = searchInput,
-                onValueChange = { searchInput = it },
+                value = state.seriesSearchQuery,
+                onValueChange = { vm.onSeriesSearchQueryChanged(it) },
                 placeholder = { Text(Loc.t("Search series...", lang), color = TextMuted, fontSize = 13.sp) },
                 leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = RoyalGold) },
                 singleLine = true,
@@ -1254,12 +1332,75 @@ private fun SeriesWorkspace(vm: AppViewModel, state: AppUiState) {
                 ),
                 modifier = Modifier.weight(1f).height(52.dp)
             )
+            if (state.seriesSearchQuery.isNotEmpty()) {
+                TvActionButton(
+                    text = Loc.t("Clear", lang),
+                    icon = Icons.Default.Close,
+                    accentColor = NavySurface,
+                    onClick = { vm.onSeriesSearchQueryChanged("") }
+                )
+            }
             TvActionButton(
                 text = Loc.t("Search", lang),
                 accentColor = RoyalGold,
                 contentColor = NavyDeep,
-                onClick = { vm.loadSeries(state.seriesCategoryId, searchInput) }
+                onClick = { vm.loadSeries(state.seriesCategoryId, state.seriesSearchQuery) }
             )
+        }
+
+        // Fix #9: Instant Autocomplete Suggestions strip for Series!
+        if (state.seriesSuggestions.isNotEmpty() && state.seriesSearchQuery.trim().length >= 2) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(NavyPanel, RoundedCornerShape(12.dp))
+                    .border(1.dp, RoyalGold.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "${Loc.t("Suggestions", lang)} (${state.seriesSuggestions.size})",
+                    color = RoyalGoldLight,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.ExtraBold
+                )
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    itemsIndexed(state.seriesSuggestions, key = { idx, s -> "ssug_${idx}_${s.uniqueKey}" }) { _, series ->
+                        TvFocusCardStateful(
+                            onClick = { vm.openSeriesDetails(series) },
+                            modifier = Modifier.width(210.dp)
+                        ) { focused ->
+                            Row(
+                                modifier = Modifier.padding(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                AsyncImage(
+                                    model = series.posterUrl,
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .size(36.dp, 50.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(NavyDeep)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    TvMarqueeText(
+                                        text = series.name,
+                                        isFocused = focused,
+                                        color = Color.White,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    if (series.rating.isNotBlank()) {
+                                        Text("★ ${series.rating}", color = RoyalGold, fontSize = 10.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         if (activeServer.seriesCategories.isNotEmpty()) {
@@ -1268,14 +1409,14 @@ private fun SeriesWorkspace(vm: AppViewModel, state: AppUiState) {
                     TvActionButton(
                         text = Loc.t("All Categories", lang),
                         accentColor = if (state.seriesCategoryId == "*") TurqAccent else NavySurface,
-                        onClick = { searchInput = ""; vm.loadSeries("*", "") }
+                        onClick = { vm.loadSeries("*", "") }
                     )
                 }
                 itemsIndexed(activeServer.seriesCategories, key = { idx, c -> "${idx}_${c.id}" }) { _, cat ->
                     TvActionButton(
                         text = cat.name,
                         accentColor = if (state.seriesCategoryId == cat.id) TurqAccent else NavySurface,
-                        onClick = { searchInput = ""; vm.loadSeries(cat.id, "") }
+                        onClick = { vm.loadSeries(cat.id, "") }
                     )
                 }
             }
@@ -1332,7 +1473,246 @@ private fun SeriesWorkspace(vm: AppViewModel, state: AppUiState) {
     }
 }
 
-// ==================== 5. FAVORITES WORKSPACE ====================
+// ==================== 5. RADIO WORKSPACE (FIX #4) ====================
+
+@Composable
+private fun RadioWorkspace(vm: AppViewModel, state: AppUiState) {
+    val lang = state.language
+    val activeServer = state.servers.firstOrNull { it.profile.id == state.activeServerId && it.connected }
+        ?: state.servers.firstOrNull { it.connected }
+    if (activeServer == null) {
+        EmptyStatePrompt(Loc.t("Connect a server first", lang), Loc.t("Servers", lang)) { vm.setSection(MainSection.SERVERS) }
+        return
+    }
+
+    val stations = remember(state.activeServerId, state.selectedRadioCategoryId, state.radioSearchQuery, activeServer.radioChannels) {
+        vm.getDisplayedRadioStations()
+    }
+    val pState by vm.player.state.collectAsState()
+
+    if (activeServer.radioChannels.isEmpty()) {
+        EmptyStatePrompt(Loc.t("No radio stations found", lang), Loc.t("Live TV", lang)) {
+            vm.setSection(MainSection.LIVE_TV)
+        }
+        return
+    }
+
+    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedTextField(
+                value = state.radioSearchQuery,
+                onValueChange = { vm.setRadioSearch(it) },
+                placeholder = { Text(Loc.t("Search radio...", lang), color = TextMuted, fontSize = 13.sp) },
+                leadingIcon = { Icon(Icons.Default.Radio, contentDescription = null, tint = TurqBright) },
+                singleLine = true,
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = RoyalGold,
+                    unfocusedBorderColor = NavyBorder,
+                    focusedTextColor = Color.White,
+                    unfocusedTextColor = TextPrimary
+                ),
+                modifier = Modifier.weight(1f).height(52.dp)
+            )
+            if (state.radioSearchQuery.isNotEmpty()) {
+                TvActionButton(
+                    text = Loc.t("Clear", lang),
+                    icon = Icons.Default.Close,
+                    accentColor = NavySurface,
+                    onClick = { vm.setRadioSearch("") }
+                )
+            }
+        }
+
+        Row(modifier = Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            // Left: Radio Country/Category Column (instant focus-switch!)
+            LazyColumn(
+                modifier = Modifier
+                    .width(200.dp)
+                    .fillMaxHeight()
+                    .background(NavyPanel, RoundedCornerShape(12.dp))
+                    .border(1.dp, NavyBorder.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
+                    .padding(8.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                item(key = "rad_all") {
+                    TvFocusCardStateful(
+                        onClick = { vm.selectRadioCategory("*") },
+                        onFocused = { vm.selectRadioCategory("*") },
+                        selected = state.selectedRadioCategoryId == "*",
+                        modifier = Modifier.fillMaxWidth()
+                    ) { focused ->
+                        TvMarqueeText(
+                            text = "${Loc.t("All Stations", lang)} (${activeServer.radioChannels.size})",
+                            isFocused = focused,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp)
+                        )
+                    }
+                }
+                itemsIndexed(activeServer.radioCategories, key = { idx, c -> "${idx}_${c.id}" }) { _, cat ->
+                    TvFocusCardStateful(
+                        onClick = { vm.selectRadioCategory(cat.id) },
+                        onFocused = { vm.selectRadioCategory(cat.id) },
+                        selected = state.selectedRadioCategoryId == cat.id,
+                        modifier = Modifier.fillMaxWidth()
+                    ) { focused ->
+                        TvMarqueeText(
+                            text = cat.name,
+                            isFocused = focused,
+                            fontSize = 13.sp,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp)
+                        )
+                    }
+                }
+            }
+
+            // Middle: Stations list
+            Column(
+                modifier = Modifier
+                    .weight(1.2f)
+                    .fillMaxHeight()
+                    .background(NavyPanel, RoundedCornerShape(12.dp))
+                    .border(1.dp, NavyBorder.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
+                    .padding(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "${stations.size} ${Loc.t("Radio Stations", lang)}",
+                    color = RoyalGoldLight,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(horizontal = 6.dp)
+                )
+                LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    itemsIndexed(stations, key = { idx, st -> "${idx}_${st.uniqueKey}" }) { _, station ->
+                        val isPlaying = state.playingRadioStation?.uniqueKey == station.uniqueKey
+                        val isFav = station.uniqueKey in state.favorites
+                        TvFocusCardStateful(
+                            onClick = { vm.playRadioStation(station) },
+                            selected = isPlaying,
+                            modifier = Modifier.fillMaxWidth()
+                        ) { focused ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (isPlaying) Icons.Default.GraphicEq else Icons.Default.Radio,
+                                    contentDescription = null,
+                                    tint = if (isPlaying) RoyalGold else TurqBright,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    TvMarqueeText(
+                                        text = station.name,
+                                        isFocused = focused,
+                                        color = Color.White,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(station.categoryName, color = TextMuted, fontSize = 11.sp)
+                                }
+                                if (isFav) Text("★", color = RoyalGold, fontSize = 14.sp)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Right: Radio Now Playing Card
+            val playing = state.playingRadioStation
+            Column(
+                modifier = Modifier
+                    .weight(0.95f)
+                    .fillMaxHeight()
+                    .background(NavyPanel, RoundedCornerShape(12.dp))
+                    .border(1.5.dp, RoyalGold.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                    .padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(116.dp)
+                        .clip(CircleShape)
+                        .background(NavySurface)
+                        .border(2.dp, if (playing != null) RoyalGold else NavyBorder, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (!playing?.logoUrl.isNullOrBlank()) {
+                        AsyncImage(
+                            model = playing?.logoUrl,
+                            contentDescription = null,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.size(84.dp)
+                        )
+                    } else {
+                        Icon(
+                            imageVector = if (playing != null) Icons.Default.GraphicEq else Icons.Default.Radio,
+                            contentDescription = null,
+                            tint = if (playing != null) RoyalGold else TextMuted,
+                            modifier = Modifier.size(54.dp)
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(16.dp))
+                if (playing != null) {
+                    Text(
+                        text = if (pState.isBuffering) Loc.t("Loading...", lang) else "● ${Loc.t("Now Playing", lang)}",
+                        color = TurqBright,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = playing.name,
+                        color = Color.White,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Black,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = playing.categoryName,
+                        color = RoyalGoldLight,
+                        fontSize = 13.sp
+                    )
+                    Spacer(modifier = Modifier.height(18.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        TvActionButton(
+                            text = Loc.t("Stop", lang),
+                            icon = Icons.Default.Stop,
+                            accentColor = DangerRed,
+                            onClick = { vm.stopRadio() }
+                        )
+                        TvActionButton(
+                            text = if (playing.uniqueKey in state.favorites) "★" else "☆",
+                            accentColor = NavySurface,
+                            onClick = { vm.toggleFavorite(playing) }
+                        )
+                    }
+                } else {
+                    Text(
+                        text = Loc.t("Radio", lang),
+                        color = TextSecondary,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+    }
+}
+
+// ==================== 6. FAVORITES WORKSPACE ====================
 
 @Composable
 private fun FavoritesWorkspace(vm: AppViewModel, state: AppUiState) {
@@ -1353,19 +1733,31 @@ private fun FavoritesWorkspace(vm: AppViewModel, state: AppUiState) {
         modifier = Modifier.fillMaxSize()
     ) {
         itemsIndexed(favChannels, key = { idx, ch -> "${idx}_${ch.uniqueKey}" }) { _, ch ->
-            TvFocusCard(
-                onClick = { vm.playChannel(ch, goFullscreen = true) },
-                onLongClick = { vm.openChannelContextMenu(ch) },
+            TvFocusCardStateful(
+                onClick = {
+                    if (ch.isRadio) {
+                        vm.setSection(MainSection.RADIO)
+                        vm.playRadioStation(ch)
+                    } else {
+                        vm.playChannel(ch, goFullscreen = true)
+                    }
+                },
+                onLongClick = { if (!ch.isRadio) vm.openChannelContextMenu(ch) },
                 modifier = Modifier.fillMaxWidth()
-            ) {
+            ) { focused ->
                 Row(
                     modifier = Modifier.padding(12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text("★", color = RoyalGold, fontSize = 18.sp)
+                    Text(if (ch.isRadio) "📻" else "★", color = RoyalGold, fontSize = 18.sp)
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(ch.name, fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        TvMarqueeText(
+                            text = ch.name,
+                            isFocused = focused,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.sp
+                        )
                         Text(ch.categoryName, color = TextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     Icon(Icons.Default.PlayArrow, contentDescription = null, tint = TurqBright)
@@ -1375,7 +1767,7 @@ private fun FavoritesWorkspace(vm: AppViewModel, state: AppUiState) {
     }
 }
 
-// ==================== 6. RECORDINGS WORKSPACE ====================
+// ==================== 7. RECORDINGS WORKSPACE ====================
 
 @Composable
 private fun RecordingsWorkspace(
@@ -1456,7 +1848,7 @@ private fun RecordingsWorkspace(
     }
 }
 
-// ==================== 7. SERVERS MANAGER WORKSPACE ====================
+// ==================== 8. SERVERS MANAGER WORKSPACE ====================
 
 @Composable
 private fun ServersWorkspace(vm: AppViewModel, state: AppUiState) {
@@ -1563,7 +1955,7 @@ private fun ServersWorkspace(vm: AppViewModel, state: AppUiState) {
     }
 }
 
-// ==================== 8. SETTINGS, EPG SYNC & APK AUTO-UPDATER ====================
+// ==================== 9. SETTINGS, EPG SYNC & APK AUTO-UPDATER ====================
 
 @Composable
 private fun SettingsWorkspace(vm: AppViewModel, state: AppUiState) {

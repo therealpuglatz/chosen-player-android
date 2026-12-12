@@ -13,6 +13,7 @@ import com.chosenplayer.tv.sources.*
 import com.chosenplayer.tv.storage.AppStorage
 import com.chosenplayer.tv.storage.SecretStore
 import com.chosenplayer.tv.updates.ApkUpdateService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -28,6 +29,7 @@ enum class MainSection {
     LIVE_SPORTS,
     VOD,
     SERIES,
+    RADIO,
     FAVORITES,
     RECORDINGS,
     SERVERS,
@@ -45,6 +47,8 @@ data class SportsGuideRow(
 )
 
 data class AppUiState(
+    val showSplash: Boolean = true,
+    val showExitDialog: Boolean = false,
     val section: MainSection = MainSection.LIVE_TV,
     val language: String = "en",
     val statusBanner: String = "",
@@ -60,22 +64,29 @@ data class AppUiState(
     val favorites: Set<String> = emptySet(),
     val isFullscreen: Boolean = false,
     val fullscreenExitNonce: Int = 0,
+    val zapNonce: Int = 0,
     val autoConnectingOnStartup: Boolean = false,
     // Channel long-press context menu
     val contextMenuChannel: ChannelItem? = null,
+    // Radio
+    val selectedRadioCategoryId: String = "*",
+    val radioSearchQuery: String = "",
+    val playingRadioStation: ChannelItem? = null,
     // Live Sports
     val sportsRows: List<SportsGuideRow> = emptyList(),
     val sportsLoading: Boolean = false,
     val sportsOnlyWithEpg: Boolean = true,
     val sportsQuery: String = "",
-    // VOD & Series
+    // VOD & Series + Autocomplete Suggestions
     val vodItems: List<VodItem> = emptyList(),
+    val vodSuggestions: List<VodItem> = emptyList(),
     val vodCategoryId: String = "*",
     val vodSearchQuery: String = "",
     val vodLoading: Boolean = false,
     val selectedVod: VodItem? = null,
     val vodDetailsItem: VodItem? = null,
     val seriesItems: List<SeriesItem> = emptyList(),
+    val seriesSuggestions: List<SeriesItem> = emptyList(),
     val seriesCategoryId: String = "*",
     val seriesSearchQuery: String = "",
     val seriesLoading: Boolean = false,
@@ -124,6 +135,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var focusEpgJob: Job? = null
     private var seriesLoadJob: Job? = null
     private var playbackJob: Job? = null
+    private var vodSuggestJob: Job? = null
+    private var seriesSuggestJob: Job? = null
+    private var pendingStartupChannel: Pair<ChannelItem, Boolean>? = null
     private var activeLiveList: List<ChannelItem> = emptyList()
 
     init {
@@ -168,13 +182,35 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun dismissSplash() {
+        if (!_ui.value.showSplash) return
+        _ui.value = _ui.value.copy(showSplash = false)
+        val pending = pendingStartupChannel
+        pendingStartupChannel = null
+        if (pending != null) {
+            playChannel(pending.first, goFullscreen = pending.second)
+        }
+    }
+
+    fun requestExitDialog() {
+        if (_ui.value.showSplash) return
+        _ui.value = _ui.value.copy(showExitDialog = true)
+    }
+
+    fun dismissExitDialog() {
+        _ui.value = _ui.value.copy(showExitDialog = false)
+    }
+
     fun setSection(sec: MainSection) {
-        // Release active Live TV connection when moving to VOD/Series/Recordings/Servers
-        // so single-connection Stalker/MAG portals immediately allow VOD playback!
         if (sec != MainSection.LIVE_TV && !_ui.value.isFullscreen && _ui.value.previewingChannelKey != null) {
             playbackJob?.cancel()
             player.stop()
             _ui.value = _ui.value.copy(previewingChannelKey = null)
+        }
+        if (sec != MainSection.RADIO && _ui.value.playingRadioStation != null) {
+            playbackJob?.cancel()
+            player.stop()
+            _ui.value = _ui.value.copy(playingRadioStation = null)
         }
         _ui.value = _ui.value.copy(section = sec)
         when (sec) {
@@ -288,7 +324,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun disconnectServer(serverId: String) {
         providers.remove(serverId)
-        if (_ui.value.selectedChannel?.serverId == serverId) {
+        if (_ui.value.selectedChannel?.serverId == serverId || _ui.value.playingRadioStation?.serverId == serverId) {
+            playbackJob?.cancel()
             player.stop()
         }
         updateServerState(serverId) {
@@ -298,6 +335,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 statusText = "Offline",
                 liveCategories = emptyList(),
                 liveChannels = emptyList(),
+                radioCategories = emptyList(),
+                radioChannels = emptyList(),
                 vodCategories = emptyList(),
                 seriesCategories = emptyList()
             )
@@ -312,6 +351,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _ui.value = _ui.value.copy(
             previewingChannelKey = if (_ui.value.selectedChannel?.serverId == serverId) null else _ui.value.previewingChannelKey,
             selectedChannel = if (_ui.value.selectedChannel?.serverId == serverId) null else _ui.value.selectedChannel,
+            playingRadioStation = if (_ui.value.playingRadioStation?.serverId == serverId) null else _ui.value.playingRadioStation,
             vodItems = if (_ui.value.activeServerId == serverId) emptyList() else _ui.value.vodItems,
             seriesItems = if (_ui.value.activeServerId == serverId) emptyList() else _ui.value.seriesItems,
             statusBanner = "Disconnected"
@@ -350,6 +390,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val liveChs = provider.getLiveChannels("*")
                 val vodCats = runCatching { provider.getCategories("vod") }.getOrDefault(emptyList())
                 val seriesCats = runCatching { provider.getCategories("series") }.getOrDefault(emptyList())
+                val radioChs = runCatching { provider.getRadioChannels() }.getOrDefault(emptyList())
+                val radioCats = radioChs
+                    .map { it.categoryName.ifBlank { it.countryHint.ifBlank { "Radio" } } }
+                    .distinct()
+                    .sorted()
+                    .map { CategoryInfo(id = it, name = it, mediaType = "radio") }
 
                 providers[serverId] = provider
                 updateServerState(serverId) {
@@ -360,6 +406,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         expiryText = provider.expiryText,
                         liveCategories = liveCats,
                         liveChannels = liveChs,
+                        radioCategories = radioCats,
+                        radioChannels = radioChs,
                         vodCategories = vodCats,
                         seriesCategories = seriesCats
                     )
@@ -377,22 +425,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 _ui.value = _ui.value.copy(
                     activeServerId = serverId,
                     selectedCategoryId = savedCatId,
+                    selectedRadioCategoryId = "*",
                     liveSearchQuery = "",
                     selectedChannel = lastCh ?: liveChs.firstOrNull(),
                     vodItems = emptyList(),
+                    vodSuggestions = emptyList(),
                     seriesItems = emptyList(),
+                    seriesSuggestions = emptyList(),
                     autoConnectingOnStartup = false,
-                    statusBanner = "${p.name}: ${liveChs.size} channels loaded"
+                    statusBanner = "${p.name}: ${liveChs.size} channels" + if (radioChs.isNotEmpty()) " · ${radioChs.size} radio" else ""
                 )
 
                 if (autoOpenLastChannel && liveChs.isNotEmpty()) {
                     _ui.value = _ui.value.copy(section = MainSection.LIVE_TV)
-                    if (lastCh != null) {
-                        playChannel(lastCh, goFullscreen = true)
+                    val targetCh = lastCh ?: liveChs.first()
+                    val wantFullscreen = lastCh != null
+                    if (_ui.value.showSplash) {
+                        // Hold playback until the 4.5s splash screen finishes fading out
+                        pendingStartupChannel = targetCh to wantFullscreen
                     } else {
-                        val firstCh = liveChs.first()
-                        selectChannel(firstCh)
-                        playChannel(firstCh, goFullscreen = false)
+                        if (!wantFullscreen) selectChannel(targetCh)
+                        playChannel(targetCh, goFullscreen = wantFullscreen)
                     }
                 }
             } catch (t: Throwable) {
@@ -412,21 +465,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _ui.value = _ui.value.copy(servers = list)
     }
 
-    // ==================== LIVE TV, 2-CLICK PREVIEW/FULLSCREEN & FOCUS EPG ====================
+    // ==================== LIVE TV, INSTANT CATEGORY FOCUS, 2-CLICK PREVIEW/FULLSCREEN ====================
 
     fun selectActiveServer(serverId: String) {
         val savedCat = storage.loadSettings().lastCategoryByServer[serverId] ?: "*"
         _ui.value = _ui.value.copy(
             activeServerId = serverId,
             selectedCategoryId = savedCat,
+            selectedRadioCategoryId = "*",
             liveSearchQuery = "",
             categorySwitchNonce = _ui.value.categorySwitchNonce + 1,
             vodItems = emptyList(),
-            seriesItems = emptyList()
+            vodSuggestions = emptyList(),
+            seriesItems = emptyList(),
+            seriesSuggestions = emptyList()
         )
     }
 
-    // Fix #5: Selecting ANY category immediately clears liveSearchQuery so channels switch right away!
+    // Fix #2: Moving focus onto any category immediately switches displayed channels without pressing OK!
+    fun onCategoryFocused(catId: String) {
+        if (_ui.value.selectedCategoryId == catId && _ui.value.liveSearchQuery.isBlank()) return
+        selectCategory(catId)
+    }
+
     fun selectCategory(catId: String) {
         _ui.value = _ui.value.copy(
             selectedCategoryId = catId,
@@ -476,7 +537,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (favs.isEmpty()) return emptyList()
         return _ui.value.servers
             .filter { it.connected }
-            .flatMap { it.liveChannels }
+            .flatMap { it.liveChannels + it.radioChannels }
+            .distinctBy { it.uniqueKey }
             .filter { it.uniqueKey in favs }
     }
 
@@ -511,7 +573,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         onChannelFocused(channel)
     }
 
-    // 1st click plays in small preview; 2nd click on the already-previewing channel expands to Fullscreen instantly (0ms)!
     fun onChannelClickedInLiveList(channel: ChannelItem, isCompactPhone: Boolean) {
         if (isCompactPhone) {
             playChannel(channel, goFullscreen = true)
@@ -529,7 +590,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _ui.value = _ui.value.copy(
             selectedChannel = channel,
             previewingChannelKey = channel.uniqueKey,
-            isFullscreen = goFullscreen
+            playingRadioStation = null,
+            isFullscreen = goFullscreen,
+            zapNonce = if (goFullscreen) _ui.value.zapNonce + 1 else _ui.value.zapNonce
         )
 
         val curSettings = storage.loadSettings()
@@ -564,7 +627,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     subtitle = subtitleText,
                     isLive = true
                 )
-            } catch (e: kotlinx.coroutines.CancellationException) {
+            } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
                 player.showError("Play error: ${e.message ?: "Failed"}")
@@ -581,6 +644,70 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (idx < 0) return
         val nextIdx = (idx + delta + list.size) % list.size
         playChannel(list[nextIdx], goFullscreen = _ui.value.isFullscreen)
+    }
+
+    // ==================== RADIO WORKSPACE (FIX #4) ====================
+
+    fun selectRadioCategory(catId: String) {
+        if (_ui.value.selectedRadioCategoryId == catId && _ui.value.radioSearchQuery.isBlank()) return
+        _ui.value = _ui.value.copy(selectedRadioCategoryId = catId, radioSearchQuery = "")
+    }
+
+    fun setRadioSearch(q: String) {
+        _ui.value = _ui.value.copy(radioSearchQuery = q)
+    }
+
+    fun getDisplayedRadioStations(): List<ChannelItem> {
+        val state = _ui.value
+        val activeSrv = state.servers.firstOrNull { it.profile.id == state.activeServerId && it.connected }
+            ?: state.servers.firstOrNull { it.connected }
+            ?: return emptyList()
+
+        val q = state.radioSearchQuery.trim()
+        val tokens = if (q.isNotEmpty()) q.lowercase(Locale.ROOT).split(Regex("\\s+")).filter { it.isNotEmpty() } else emptyList()
+        val base = if (tokens.isNotEmpty() || state.selectedRadioCategoryId == "*") {
+            activeSrv.radioChannels
+        } else {
+            activeSrv.radioChannels.filter { it.categoryId == state.selectedRadioCategoryId }
+        }
+        return if (tokens.isEmpty()) base else base.filter { ch ->
+            val hay = "${ch.name} ${ch.categoryName}".lowercase(Locale.ROOT)
+            tokens.all { hay.contains(it) }
+        }
+    }
+
+    fun playRadioStation(station: ChannelItem) {
+        val prov = providers[station.serverId] ?: return
+        playbackJob?.cancel()
+        player.prepareLoading(station.name, station.categoryName, isLive = true)
+        _ui.value = _ui.value.copy(
+            playingRadioStation = station,
+            previewingChannelKey = null,
+            statusBanner = "📻 ${station.name}"
+        )
+        playbackJob = viewModelScope.launch {
+            try {
+                val (url, headers) = prov.resolveRadioUrl(station)
+                player.playStream(
+                    url = url,
+                    headers = headers,
+                    title = station.name,
+                    subtitle = station.categoryName,
+                    isLive = true
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                player.showError("Radio error: ${e.message ?: "Failed"}")
+                _ui.value = _ui.value.copy(statusBanner = "Radio error: ${e.message}")
+            }
+        }
+    }
+
+    fun stopRadio() {
+        playbackJob?.cancel()
+        player.stop()
+        _ui.value = _ui.value.copy(playingRadioStation = null, statusBanner = "Radio stopped")
     }
 
     // ==================== CHANNEL CONTEXT MENU (LONG-PRESS OK) ====================
@@ -644,7 +771,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     subtitle = program.title,
                     isLive = false
                 )
-            } catch (e: kotlinx.coroutines.CancellationException) {
+            } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
                 player.showError("Catchup error: ${e.message ?: "Failed"}")
@@ -736,18 +863,51 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    // ==================== VOD & SERIES + IMDB ====================
+    // ==================== VOD & SERIES + LIVE AUTOCOMPLETE SUGGESTIONS (FIX #9) ====================
+
+    fun onVodSearchQueryChanged(query: String) {
+        _ui.value = _ui.value.copy(vodSearchQuery = query)
+        vodSuggestJob?.cancel()
+        val trimmed = query.trim()
+        if (trimmed.length < 2) {
+            _ui.value = _ui.value.copy(vodSuggestions = emptyList())
+            if (trimmed.isEmpty()) loadVod(_ui.value.vodCategoryId, "")
+            return
+        }
+        val srvId = _ui.value.activeServerId ?: _ui.value.servers.firstOrNull { it.connected }?.profile?.id ?: return
+        val prov = providers[srvId] ?: return
+        vodSuggestJob = viewModelScope.launch {
+            delay(260)
+            val hits = runCatching { prov.searchVod(trimmed) }.getOrDefault(emptyList()).distinctBy { it.uniqueKey }
+            if (_ui.value.vodSearchQuery.trim() == trimmed) {
+                _ui.value = _ui.value.copy(
+                    vodSuggestions = hits.take(10),
+                    vodItems = hits
+                )
+            }
+        }
+    }
 
     fun loadVod(categoryId: String = "*", searchQuery: String = "") {
         val srvId = _ui.value.activeServerId ?: _ui.value.servers.firstOrNull { it.connected }?.profile?.id ?: return
         val prov = providers[srvId] ?: return
-        _ui.value = _ui.value.copy(vodLoading = true, vodCategoryId = categoryId, vodSearchQuery = searchQuery)
+        vodSuggestJob?.cancel()
+        _ui.value = _ui.value.copy(
+            vodLoading = true,
+            vodCategoryId = categoryId,
+            vodSearchQuery = searchQuery,
+            vodSuggestions = if (searchQuery.trim().length < 2) emptyList() else _ui.value.vodSuggestions
+        )
         viewModelScope.launch {
             val items = runCatching {
                 if (searchQuery.trim().length >= 2) prov.searchVod(searchQuery.trim())
                 else prov.getVodItems(categoryId, 1).first
             }.getOrDefault(emptyList()).distinctBy { it.uniqueKey }
-            _ui.value = _ui.value.copy(vodItems = items, vodLoading = false)
+            _ui.value = _ui.value.copy(
+                vodItems = items,
+                vodSuggestions = if (searchQuery.trim().length >= 2) items.take(10) else emptyList(),
+                vodLoading = false
+            )
         }
     }
 
@@ -774,7 +934,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val prov = providers[item.serverId] ?: return
         val wasPlaying = player.state.value.isPlaying || _ui.value.previewingChannelKey != null
         playbackJob?.cancel()
-        // Immediately stop any active Live TV stream & clear old media so Stalker frees the 1-connection slot!
         player.prepareLoading(item.name, item.categoryName, isLive = false)
         _ui.value = _ui.value.copy(
             selectedVod = item,
@@ -788,7 +947,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (wasPlaying && prov.type == SourceType.STALKER) delay(300)
                 val (url, headers) = prov.resolveVodUrl(item)
                 player.playStream(url, headers, item.name, item.categoryName, isLive = false)
-            } catch (e: kotlinx.coroutines.CancellationException) {
+            } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
                 player.showError("VOD error: ${e.message ?: "Unable to resolve movie link"}")
@@ -797,20 +956,52 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun onSeriesSearchQueryChanged(query: String) {
+        _ui.value = _ui.value.copy(seriesSearchQuery = query)
+        seriesSuggestJob?.cancel()
+        val trimmed = query.trim()
+        if (trimmed.length < 2) {
+            _ui.value = _ui.value.copy(seriesSuggestions = emptyList())
+            if (trimmed.isEmpty()) loadSeries(_ui.value.seriesCategoryId, "")
+            return
+        }
+        val srvId = _ui.value.activeServerId ?: _ui.value.servers.firstOrNull { it.connected }?.profile?.id ?: return
+        val prov = providers[srvId] ?: return
+        seriesSuggestJob = viewModelScope.launch {
+            delay(260)
+            val hits = runCatching { prov.searchSeries(trimmed) }.getOrDefault(emptyList()).distinctBy { it.uniqueKey }
+            if (_ui.value.seriesSearchQuery.trim() == trimmed) {
+                _ui.value = _ui.value.copy(
+                    seriesSuggestions = hits.take(10),
+                    seriesItems = hits
+                )
+            }
+        }
+    }
+
     fun loadSeries(categoryId: String = "*", searchQuery: String = "") {
         val srvId = _ui.value.activeServerId ?: _ui.value.servers.firstOrNull { it.connected }?.profile?.id ?: return
         val prov = providers[srvId] ?: return
-        _ui.value = _ui.value.copy(seriesLoading = true, seriesCategoryId = categoryId, seriesSearchQuery = searchQuery)
+        seriesSuggestJob?.cancel()
+        _ui.value = _ui.value.copy(
+            seriesLoading = true,
+            seriesCategoryId = categoryId,
+            seriesSearchQuery = searchQuery,
+            seriesSuggestions = if (searchQuery.trim().length < 2) emptyList() else _ui.value.seriesSuggestions
+        )
         viewModelScope.launch {
             val items = runCatching {
                 if (searchQuery.trim().length >= 2) prov.searchSeries(searchQuery.trim())
                 else prov.getSeriesItems(categoryId, 1).first
             }.getOrDefault(emptyList()).distinctBy { it.uniqueKey }
-            _ui.value = _ui.value.copy(seriesItems = items, seriesLoading = false)
+            _ui.value = _ui.value.copy(
+                seriesItems = items,
+                seriesSuggestions = if (searchQuery.trim().length >= 2) items.take(10) else emptyList(),
+                seriesLoading = false
+            )
         }
     }
 
-    // Fix #4: Open dedicated Series Details Modal (Seasons -> Episodes -> Pick Episode to Play)
     fun openSeriesDetails(item: SeriesItem) {
         val prov = providers[item.serverId] ?: return
         _ui.value = _ui.value.copy(
@@ -859,7 +1050,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _ui.value = _ui.value.copy(seriesDetailsItem = null)
     }
 
-    // Selecting a season ONLY switches/loads its episode list — NEVER auto-plays!
     fun selectSeason(season: SeasonItem) {
         val series = _ui.value.selectedSeries ?: return
         val prov = providers[series.serverId] ?: return
@@ -897,7 +1087,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     subtitle = ep.title,
                     isLive = false
                 )
-            } catch (e: kotlinx.coroutines.CancellationException) {
+            } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
                 player.showError("Episode error: ${e.message ?: "Unable to resolve episode link"}")
@@ -906,7 +1096,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    // ==================== SUBTITLES (PC-PARITY WIZDOM + OPENSUBTITLES) ====================
+    // ==================== SUBTITLES ====================
 
     fun openSubtitlesSearch(season: Int? = null, episode: Int? = null) {
         val imdbId = _ui.value.selectedImdb?.imdbId ?: ""

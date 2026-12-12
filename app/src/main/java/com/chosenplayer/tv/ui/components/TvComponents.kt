@@ -3,6 +3,7 @@ package com.chosenplayer.tv.ui.components
 import android.os.SystemClock
 import android.view.KeyEvent
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
@@ -19,6 +20,7 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.tv.material3.Border
@@ -28,9 +30,38 @@ import androidx.tv.material3.Glow
 import androidx.tv.material3.Surface as TvSurface
 import com.chosenplayer.tv.ui.theme.*
 
+@Composable
+fun TvMarqueeText(
+    text: String,
+    isFocused: Boolean,
+    modifier: Modifier = Modifier,
+    color: Color = Color.Unspecified,
+    fontSize: TextUnit = 14.sp,
+    fontWeight: FontWeight? = null
+) {
+    val mod = if (isFocused) {
+        modifier.basicMarquee(
+            iterations = Int.MAX_VALUE,
+            initialDelayMillis = 350,
+            velocity = 48.dp
+        )
+    } else {
+        modifier
+    }
+    Text(
+        text = text,
+        color = color,
+        fontSize = fontSize,
+        fontWeight = fontWeight,
+        maxLines = 1,
+        overflow = if (isFocused) TextOverflow.Clip else TextOverflow.Ellipsis,
+        modifier = mod
+    )
+}
+
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
-fun TvFocusCard(
+fun TvFocusCardStateful(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     onLongClick: (() -> Unit)? = null,
@@ -40,14 +71,15 @@ fun TvFocusCard(
     focusedContainerColor: Color = Color(0xFF4B6B85),
     cornerRadius: Dp = 12.dp,
     focusedScale: Float = 1.03f,
-    content: @Composable BoxScope.() -> Unit
+    content: @Composable BoxScope.(isFocused: Boolean) -> Unit
 ) {
     val shape = RoundedCornerShape(cornerRadius)
     var lastLongClickAt by remember { mutableLongStateOf(0L) }
+    var isFocused by remember { mutableStateOf(false) }
 
-    var cardMod = modifier
-    if (onFocused != null) {
-        cardMod = cardMod.onFocusChanged { if (it.isFocused) onFocused() }
+    var cardMod = modifier.onFocusChanged { fs ->
+        isFocused = fs.isFocused
+        if (fs.isFocused) onFocused?.invoke()
     }
     if (onLongClick != null) {
         cardMod = cardMod.onKeyEvent { ev ->
@@ -94,9 +126,38 @@ fun TvFocusCard(
         scale = ClickableSurfaceDefaults.scale(focusedScale = focusedScale),
         glow = ClickableSurfaceDefaults.glow(
             focusedGlow = Glow(elevationColor = RoyalGold.copy(alpha = 0.48f), elevation = 10.dp)
-        ),
-        content = content
-    )
+        )
+    ) {
+        content(isFocused)
+    }
+}
+
+@Composable
+fun TvFocusCard(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    onLongClick: (() -> Unit)? = null,
+    onFocused: (() -> Unit)? = null,
+    selected: Boolean = false,
+    containerColor: Color = NavySurface,
+    focusedContainerColor: Color = Color(0xFF4B6B85),
+    cornerRadius: Dp = 12.dp,
+    focusedScale: Float = 1.03f,
+    content: @Composable BoxScope.() -> Unit
+) {
+    TvFocusCardStateful(
+        onClick = onClick,
+        modifier = modifier,
+        onLongClick = onLongClick,
+        onFocused = onFocused,
+        selected = selected,
+        containerColor = containerColor,
+        focusedContainerColor = focusedContainerColor,
+        cornerRadius = cornerRadius,
+        focusedScale = focusedScale
+    ) { _ ->
+        content()
+    }
 }
 
 @OptIn(ExperimentalTvMaterial3Api::class)
@@ -190,7 +251,7 @@ fun TvNavRailButton(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 11.dp),
+                .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {

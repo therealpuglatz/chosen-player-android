@@ -53,6 +53,9 @@ interface SourceProvider {
     suspend fun resolveVodUrl(item: VodItem): Pair<String, Map<String, String>>
     suspend fun resolveEpisodeUrl(episode: EpisodeItem): Pair<String, Map<String, String>>
 
+    suspend fun getRadioChannels(): List<ChannelItem> = emptyList()
+    suspend fun resolveRadioUrl(channel: ChannelItem): Pair<String, Map<String, String>> = resolveLiveUrl(channel)
+
     suspend fun fetchChannelShortEpg(channel: ChannelItem): List<EpgProgram> = emptyList()
     suspend fun fetchCatchupPrograms(channel: ChannelItem): List<EpgProgram> = emptyList()
     suspend fun resolveCatchupUrl(channel: ChannelItem, program: EpgProgram): Pair<String, Map<String, String>>? = null

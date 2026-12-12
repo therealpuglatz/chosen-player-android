@@ -743,6 +743,96 @@ class StalkerProvider(
         return url to buildStreamHeaders()
     }
 
+    override suspend fun getRadioChannels(): List<ChannelItem> {
+        val out = ArrayList<ChannelItem>()
+        val seen = HashSet<String>()
+
+        fun parseRadioRow(r: JSONObject): ChannelItem? {
+            val id = r.optString("id", "").trim()
+            val cmd = r.optString("cmd", "").trim()
+            if (id.isEmpty() || cmd.isEmpty()) return null
+            val name = SharedHttp.pickCleanTitle(
+                r.optString("name", ""),
+                r.optString("title", ""),
+                fallback = "Radio $id"
+            )
+            val rawGroup = r.optString("genre_name", "")
+                .ifBlank { r.optString("category_name", "") }
+                .ifBlank { r.optString("country", "") }
+                .trim()
+            val detectedCountry = ChannelNormalizer.detectCountry(name, rawGroup, "")
+            val catName = when {
+                rawGroup.isNotEmpty() -> rawGroup
+                detectedCountry.isNotEmpty() -> detectedCountry
+                else -> "Radio"
+            }
+            return ChannelItem(
+                serverId = serverId,
+                id = "radio_$id",
+                name = name,
+                categoryId = catName,
+                categoryName = catName,
+                logoUrl = resolveAbsoluteUrl(r.optString("logo", "")),
+                cmd = cmd,
+                tvgName = name,
+                countryHint = detectedCountry,
+                isSports = false,
+                isRadio = true
+            )
+        }
+
+        // 1. Dedicated Stalker "radio" module
+        val bulkRows = runCatching { extractArray(callJs("radio", "get_all_channels")) }.getOrDefault(emptyList())
+        if (bulkRows.isNotEmpty()) {
+            for (r in bulkRows) {
+                parseRadioRow(r)?.let { if (seen.add(it.id)) out.add(it) }
+            }
+        } else {
+            for (page in 1..12) {
+                val rows = runCatching {
+                    extractArray(callJs("radio", "get_ordered_list", "p" to page.toString(), "sortby" to "number"))
+                }.getOrDefault(emptyList())
+                if (rows.isEmpty()) break
+                var added = 0
+                for (r in rows) {
+                    parseRadioRow(r)?.let { if (seen.add(it.id)) { out.add(it); added++ } }
+                }
+                if (added == 0 || rows.size < 14) break
+            }
+        }
+
+        // 2. Also gather any radio stations stored inside Live TV radio categories
+        for (ch in cachedLive) {
+            val catLow = ch.categoryName.lowercase(Locale.ROOT)
+            val nameLow = ch.name.lowercase(Locale.ROOT)
+            if (catLow.contains("radio") || catLow.contains("רדיו") || nameLow.startsWith("radio ")) {
+                val group = ch.categoryName.ifBlank { ch.countryHint.ifBlank { "Radio" } }
+                if (seen.add(ch.id)) {
+                    out.add(ch.copy(categoryId = group, categoryName = group, isRadio = true))
+                }
+            }
+        }
+        return out
+    }
+
+    override suspend fun resolveRadioUrl(channel: ChannelItem): Pair<String, Map<String, String>> {
+        val headers = buildStreamHeaders()
+        suspend fun attempt(): String {
+            var u = tryCreateLink("radio", channel.cmd)
+            if (u.isNotEmpty()) return u
+            u = tryCreateLink("itv", channel.cmd)
+            if (u.isNotEmpty()) return u
+            return extractHttpUrl(channel.cmd)
+        }
+        var url = attempt()
+        if (url.isEmpty()) {
+            refreshSession()
+            url = attempt()
+        }
+        if (url.isEmpty()) throw IllegalStateException("Portal did not return a playable radio URL for ${channel.name}")
+        return url to headers
+    }
+
     override suspend fun fetchChannelShortEpg(channel: ChannelItem): List<EpgProgram> {
         return try {
             val rows = extractArray(callJs("itv", "get_short_epg", "ch_id" to channel.id, "size" to "12"))

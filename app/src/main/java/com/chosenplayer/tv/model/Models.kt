@@ -31,6 +31,8 @@ data class RuntimeServerState(
     val expiryText: String = "",
     val liveCategories: List<CategoryInfo> = emptyList(),
     val liveChannels: List<ChannelItem> = emptyList(),
+    val radioCategories: List<CategoryInfo> = emptyList(),
+    val radioChannels: List<ChannelItem> = emptyList(),
     val vodCategories: List<CategoryInfo> = emptyList(),
     val seriesCategories: List<CategoryInfo> = emptyList()
 )
@@ -54,6 +56,7 @@ data class ChannelItem(
     val tvgName: String = "",
     val countryHint: String = "",
     val isSports: Boolean = false,
+    val isRadio: Boolean = false,
     val hasArchive: Boolean = false,
     val archiveHours: Int = 0,
     val streamHeaders: Map<String, String> = emptyMap()

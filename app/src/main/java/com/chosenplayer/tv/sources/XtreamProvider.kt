@@ -206,6 +206,7 @@ class XtreamProvider(
             var logo = ""
             var tvArchive = 0
             var archiveDays = 0
+            var streamType = ""
             r.beginObject()
             while (r.hasNext()) {
                 when (r.nextName()) {
@@ -216,6 +217,7 @@ class XtreamProvider(
                     "stream_icon" -> logo = nextStringSafe(r).trim()
                     "tv_archive" -> tvArchive = nextStringSafe(r).toIntOrNull() ?: 0
                     "tv_archive_duration" -> archiveDays = nextStringSafe(r).toIntOrNull() ?: 0
+                    "stream_type" -> streamType = nextStringSafe(r).trim()
                     else -> r.skipValue()
                 }
             }
@@ -223,6 +225,9 @@ class XtreamProvider(
             if (id.isEmpty()) return@streamJsonArray null
             val finalName = name.ifBlank { "Channel $id" }
             val catName = liveCatMap[catId] ?: ""
+            val isRadio = streamType.contains("radio", ignoreCase = true) ||
+                catName.contains("radio", ignoreCase = true) ||
+                catName.contains("רדיו")
             val hasArchive = tvArchive == 1 || archiveDays > 0
             ChannelItem(
                 serverId = serverId,
@@ -235,7 +240,8 @@ class XtreamProvider(
                 tvgId = epgId,
                 tvgName = finalName,
                 countryHint = ChannelNormalizer.detectCountry(finalName, catName, epgId),
-                isSports = ChannelNormalizer.isSportsChannel(finalName, catName),
+                isSports = !isRadio && ChannelNormalizer.isSportsChannel(finalName, catName),
+                isRadio = isRadio,
                 hasArchive = hasArchive,
                 archiveHours = if (hasArchive) (if (archiveDays > 0) archiveDays * 24 else 72) else 0
             )
@@ -452,6 +458,63 @@ class XtreamProvider(
 
     override suspend fun getEpisodes(series: SeriesItem, season: SeasonItem): List<EpisodeItem> {
         return season.preloadedEpisodes
+    }
+
+    override suspend fun getRadioChannels(): List<ChannelItem> {
+        val out = ArrayList<ChannelItem>()
+        val seen = HashSet<String>()
+
+        // 1. Radio streams already labeled inside get_live_streams
+        for (ch in cachedLive) {
+            if (ch.isRadio && seen.add(ch.id)) {
+                val grp = ch.categoryName.ifBlank { ch.countryHint.ifBlank { "Radio" } }
+                out.add(ch.copy(categoryId = grp, categoryName = grp, isRadio = true))
+            }
+        }
+
+        // 2. Also query dedicated get_radio_streams if supported by panel
+        val uEnc = URLEncoder.encode(username, "UTF-8")
+        val pEnc = URLEncoder.encode(password, "UTF-8")
+        val extra = runCatching {
+            streamJsonArray(apiUrl("get_radio_streams")) { r ->
+                var id = ""
+                var name = ""
+                var catId = ""
+                var logo = ""
+                r.beginObject()
+                while (r.hasNext()) {
+                    when (r.nextName()) {
+                        "stream_id" -> id = nextStringSafe(r).trim()
+                        "name" -> name = nextStringSafe(r).trim()
+                        "category_id" -> catId = nextStringSafe(r).trim()
+                        "stream_icon" -> logo = nextStringSafe(r).trim()
+                        else -> r.skipValue()
+                    }
+                }
+                r.endObject()
+                if (id.isEmpty()) return@streamJsonArray null
+                val finalName = name.ifBlank { "Radio $id" }
+                val country = ChannelNormalizer.detectCountry(finalName, liveCatMap[catId] ?: "", "")
+                val grp = (liveCatMap[catId] ?: "").ifBlank { country.ifBlank { "Radio" } }
+                ChannelItem(
+                    serverId = serverId,
+                    id = id,
+                    name = finalName,
+                    categoryId = grp,
+                    categoryName = grp,
+                    logoUrl = logo,
+                    streamUrl = "$baseUrl/live/$uEnc/$pEnc/$id.ts",
+                    tvgName = finalName,
+                    countryHint = country,
+                    isRadio = true
+                )
+            }
+        }.getOrDefault(emptyList())
+
+        for (ch in extra) {
+            if (seen.add(ch.id)) out.add(ch)
+        }
+        return out
     }
 
     override suspend fun resolveLiveUrl(channel: ChannelItem): Pair<String, Map<String, String>> =

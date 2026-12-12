@@ -86,6 +86,7 @@ class M3uProvider(
                     tvgName = tvgName.ifBlank { name },
                     countryHint = ChannelNormalizer.detectCountry(name, group, tvgId),
                     isSports = ChannelNormalizer.isSportsChannel(name, group),
+                    isRadio = attr(ext, "radio").equals("true", ignoreCase = true) || group.contains("radio", ignoreCase = true) || group.contains("רדיו"),
                     hasArchive = catchupDays > 0,
                     archiveHours = catchupDays * 24
                 )
@@ -106,6 +107,9 @@ class M3uProvider(
 
     override suspend fun getLiveChannels(categoryId: String): List<ChannelItem> =
         if (categoryId.isBlank() || categoryId == "*") channels else channels.filter { it.categoryId == categoryId }
+
+    override suspend fun getRadioChannels(): List<ChannelItem> =
+        channels.filter { it.isRadio }
 
     override suspend fun getVodItems(categoryId: String, page: Int): Pair<List<VodItem>, Boolean> = emptyList<VodItem>() to false
     override suspend fun getSeriesItems(categoryId: String, page: Int): Pair<List<SeriesItem>, Boolean> = emptyList<SeriesItem>() to false
