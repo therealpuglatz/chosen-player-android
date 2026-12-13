@@ -62,6 +62,8 @@ data class AppUiState(
     val selectedCategoryId: String = "*",
     val categorySwitchNonce: Int = 0,
     val liveSearchQuery: String = "",
+    val liveSearchEpgHits: Map<String, EpgProgram> = emptyMap(),
+    val liveSearchingEpg: Boolean = false,
     val selectedChannel: ChannelItem? = null,
     val previewingChannelKey: String? = null,
     val favorites: Set<String> = emptySet(),
@@ -149,6 +151,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var playbackJob: Job? = null
     private var vodSuggestJob: Job? = null
     private var seriesSuggestJob: Job? = null
+    private var liveEpgSearchJob: Job? = null
     private var pendingStartupChannel: Pair<ChannelItem, Boolean>? = null
     private var activeLiveList: List<ChannelItem> = emptyList()
 
@@ -456,14 +459,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     selectedCategoryId = savedCatId,
                     selectedRadioCategoryId = "*",
                     liveSearchQuery = "",
+                    liveSearchEpgHits = emptyMap(),
+                    liveSearchingEpg = false,
                     selectedChannel = lastCh ?: liveChs.firstOrNull(),
+                    vodCategoryId = "*",
+                    vodSearchQuery = "",
                     vodItems = emptyList(),
                     vodSuggestions = emptyList(),
+                    seriesCategoryId = "*",
+                    seriesSearchQuery = "",
                     seriesItems = emptyList(),
                     seriesSuggestions = emptyList(),
                     autoConnectingOnStartup = false,
                     statusBanner = "${p.name}: ${liveChs.size} channels" + if (radioChs.isNotEmpty()) " · ${radioChs.size} radio" else ""
                 )
+
+                // Background bulk provider EPG fetch (gives Stalker portals instant EPG & EPG search!)
+                viewModelScope.launch {
+                    val bulk = runCatching { provider.fetchBulkProviderEpg() }.getOrDefault(emptyMap())
+                    if (bulk.isNotEmpty()) {
+                        epgEngine.setBulkProviderPrograms(serverId, bulk)
+                        _ui.value = _ui.value.copy(epgRevision = _ui.value.epgRevision + 1)
+                    }
+                }
 
                 if (autoOpenLastChannel && liveChs.isNotEmpty()) {
                     _ui.value = _ui.value.copy(section = MainSection.LIVE_TV)
@@ -494,21 +512,42 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _ui.value = _ui.value.copy(servers = list)
     }
 
+    // Always returns a serverId that is ACTUALLY connected and present in providers!
+    private fun resolveConnectedServerId(): String? {
+        val cur = _ui.value.activeServerId
+        if (cur != null && providers.containsKey(cur) && _ui.value.servers.any { it.profile.id == cur && it.connected }) {
+            return cur
+        }
+        return _ui.value.servers.firstOrNull { it.connected && providers.containsKey(it.profile.id) }?.profile?.id
+    }
+
     // ==================== LIVE TV, INSTANT CATEGORY FOCUS, 2-CLICK PREVIEW/FULLSCREEN ====================
 
     fun selectActiveServer(serverId: String) {
         val savedCat = storage.loadSettings().lastCategoryByServer[serverId] ?: "*"
+        liveEpgSearchJob?.cancel()
         _ui.value = _ui.value.copy(
             activeServerId = serverId,
             selectedCategoryId = savedCat,
             selectedRadioCategoryId = "*",
             liveSearchQuery = "",
+            liveSearchEpgHits = emptyMap(),
+            liveSearchingEpg = false,
             categorySwitchNonce = _ui.value.categorySwitchNonce + 1,
+            vodCategoryId = "*",
+            vodSearchQuery = "",
             vodItems = emptyList(),
             vodSuggestions = emptyList(),
+            seriesCategoryId = "*",
+            seriesSearchQuery = "",
             seriesItems = emptyList(),
             seriesSuggestions = emptyList()
         )
+        when (_ui.value.section) {
+            MainSection.VOD -> loadVod("*", "")
+            MainSection.SERIES -> loadSeries("*", "")
+            else -> {}
+        }
     }
 
     // Fix #2: Moving focus onto any category immediately switches displayed channels without pressing OK!
@@ -518,12 +557,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun selectCategory(catId: String) {
+        liveEpgSearchJob?.cancel()
         _ui.value = _ui.value.copy(
             selectedCategoryId = catId,
             liveSearchQuery = "",
+            liveSearchEpgHits = emptyMap(),
+            liveSearchingEpg = false,
             categorySwitchNonce = _ui.value.categorySwitchNonce + 1
         )
-        val srvId = _ui.value.activeServerId ?: return
+        val srvId = resolveConnectedServerId() ?: return
         val cur = storage.loadSettings()
         val cats = cur.lastCategoryByServer.toMutableMap()
         cats[srvId] = catId
@@ -531,7 +573,39 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun setLiveSearch(q: String) {
-        _ui.value = _ui.value.copy(liveSearchQuery = q)
+        val trimmed = q.trim()
+        liveEpgSearchJob?.cancel()
+        if (trimmed.length < 2) {
+            _ui.value = _ui.value.copy(
+                liveSearchQuery = q,
+                liveSearchEpgHits = emptyMap(),
+                liveSearchingEpg = false
+            )
+            return
+        }
+        _ui.value = _ui.value.copy(liveSearchQuery = q, liveSearchingEpg = true)
+        val srv = _ui.value.servers.firstOrNull { it.profile.id == _ui.value.activeServerId && it.connected }
+            ?: _ui.value.servers.firstOrNull { it.connected }
+            ?: return
+        val tokens = trimmed.lowercase(Locale.ROOT).split(Regex("\\s+")).filter { it.isNotEmpty() }
+
+        liveEpgSearchJob = viewModelScope.launch {
+            delay(200)
+            val epgHits = withContext(Dispatchers.Default) {
+                epgEngine.findMatchingProgramsForChannels(
+                    serverId = srv.profile.id,
+                    serverOffsetMinutes = srv.profile.epgOffsetMinutes,
+                    channels = srv.liveChannels,
+                    tokens = tokens
+                )
+            }
+            if (_ui.value.liveSearchQuery.trim() == trimmed) {
+                _ui.value = _ui.value.copy(
+                    liveSearchEpgHits = epgHits,
+                    liveSearchingEpg = false
+                )
+            }
+        }
     }
 
     fun getDisplayedLiveChannels(): List<ChannelItem> {
@@ -552,10 +626,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val filtered = if (tokens.isEmpty()) {
             baseList
         } else {
-            baseList.filter { ch ->
+            val epgHits = state.liveSearchEpgHits
+            val now = System.currentTimeMillis() - activeSrv.profile.epgOffsetMinutes * 60_000L
+            val matched = ArrayList<Pair<Int, ChannelItem>>()
+            for (ch in baseList) {
                 val hay = "${ch.name} ${ch.categoryName}".lowercase(Locale.ROOT)
-                tokens.all { hay.contains(it) }
-            }.take(500)
+                val nameMatch = tokens.all { hay.contains(it) }
+                val epgProg = epgHits[ch.uniqueKey]
+                if (!nameMatch && epgProg == null) continue
+
+                val rank = when {
+                    epgProg != null && epgProg.isLiveAt(now) -> 0
+                    nameMatch -> 1
+                    epgProg != null && epgProg.startUtcMs > now -> 2
+                    else -> 3
+                }
+                matched.add(rank to ch)
+            }
+            matched.sortWith(compareBy<Pair<Int, ChannelItem>> { it.first }.thenBy { it.second.name.lowercase(Locale.ROOT) })
+            matched.take(500).map { it.second }
         }
         activeLiveList = filtered
         return filtered
@@ -971,7 +1060,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             if (trimmed.isEmpty()) loadVod(_ui.value.vodCategoryId, "")
             return
         }
-        val srvId = _ui.value.activeServerId ?: _ui.value.servers.firstOrNull { it.connected }?.profile?.id ?: run {
+        val srvId = resolveConnectedServerId() ?: run {
             _ui.value = _ui.value.copy(vodSearchQuery = query)
             return
         }
@@ -999,11 +1088,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun loadVod(categoryId: String = "*", searchQuery: String = "") {
-        val srvId = _ui.value.activeServerId ?: _ui.value.servers.firstOrNull { it.connected }?.profile?.id ?: return
+        val srvId = resolveConnectedServerId() ?: return
         val prov = providers[srvId] ?: return
         vodSuggestJob?.cancel()
         val trimmed = searchQuery.trim()
         _ui.value = _ui.value.copy(
+            activeServerId = srvId,
             vodLoading = true,
             vodSearching = false,
             vodCategoryId = categoryId,
@@ -1011,6 +1101,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             vodSuggestions = if (trimmed.length < 2) emptyList() else _ui.value.vodSuggestions
         )
         viewModelScope.launch {
+            val srvState = _ui.value.servers.firstOrNull { it.profile.id == srvId }
+            if (srvState != null && srvState.vodCategories.isEmpty()) {
+                val fetchedCats = runCatching { prov.getCategories("vod") }.getOrDefault(emptyList())
+                if (fetchedCats.isNotEmpty()) {
+                    updateServerState(srvId) { it.copy(vodCategories = fetchedCats) }
+                }
+            }
             val items = runCatching {
                 if (trimmed.length >= 2) prov.searchVod(trimmed)
                 else prov.getVodItems(categoryId, 1).first
@@ -1083,7 +1180,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             if (trimmed.isEmpty()) loadSeries(_ui.value.seriesCategoryId, "")
             return
         }
-        val srvId = _ui.value.activeServerId ?: _ui.value.servers.firstOrNull { it.connected }?.profile?.id ?: run {
+        val srvId = resolveConnectedServerId() ?: run {
             _ui.value = _ui.value.copy(seriesSearchQuery = query)
             return
         }
@@ -1111,11 +1208,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun loadSeries(categoryId: String = "*", searchQuery: String = "") {
-        val srvId = _ui.value.activeServerId ?: _ui.value.servers.firstOrNull { it.connected }?.profile?.id ?: return
+        val srvId = resolveConnectedServerId() ?: return
         val prov = providers[srvId] ?: return
         seriesSuggestJob?.cancel()
         val trimmed = searchQuery.trim()
         _ui.value = _ui.value.copy(
+            activeServerId = srvId,
             seriesLoading = true,
             seriesSearching = false,
             seriesCategoryId = categoryId,
@@ -1123,6 +1221,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             seriesSuggestions = if (trimmed.length < 2) emptyList() else _ui.value.seriesSuggestions
         )
         viewModelScope.launch {
+            val srvState = _ui.value.servers.firstOrNull { it.profile.id == srvId }
+            if (srvState != null && srvState.seriesCategories.isEmpty()) {
+                val fetchedCats = runCatching { prov.getCategories("series") }.getOrDefault(emptyList())
+                if (fetchedCats.isNotEmpty()) {
+                    updateServerState(srvId) { it.copy(seriesCategories = fetchedCats) }
+                }
+            }
             val items = runCatching {
                 if (trimmed.length >= 2) prov.searchSeries(trimmed)
                 else prov.getSeriesItems(categoryId, 1).first

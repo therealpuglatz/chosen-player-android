@@ -56,6 +56,7 @@ interface SourceProvider {
     suspend fun getRadioChannels(): List<ChannelItem> = emptyList()
     suspend fun resolveRadioUrl(channel: ChannelItem): Pair<String, Map<String, String>> = resolveLiveUrl(channel)
 
+    suspend fun fetchBulkProviderEpg(): Map<String, List<EpgProgram>> = emptyMap()
     suspend fun fetchChannelShortEpg(channel: ChannelItem): List<EpgProgram> = emptyList()
     suspend fun fetchCatchupPrograms(channel: ChannelItem): List<EpgProgram> = emptyList()
     suspend fun resolveCatchupUrl(channel: ChannelItem, program: EpgProgram): Pair<String, Map<String, String>>? = null

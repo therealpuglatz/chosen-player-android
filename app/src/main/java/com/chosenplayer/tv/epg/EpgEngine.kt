@@ -48,9 +48,23 @@ class EpgEngine(private val storage: AppStorage) {
         matchCache.remove("$serverId|$channelId")
     }
 
+    fun setBulkProviderPrograms(serverId: String, bulk: Map<String, List<EpgProgram>>) {
+        if (bulk.isEmpty()) return
+        val map = providerEpg.getOrPut(serverId) { ConcurrentHashMap() }
+        for ((chId, progs) in bulk) {
+            if (progs.isNotEmpty()) {
+                map[chId] = progs
+                matchCache.remove("$serverId|$chId")
+            }
+        }
+    }
+
     suspend fun syncEnabledSources(force: Boolean = false, onStatus: (String) -> Unit = {}) {
         syncMutex.withLock {
-            val enabled = sources.filter { it.Enabled && it.Url.startsWith("http") }.take(8)
+            val enabled = sources
+                .filter { it.Enabled && it.Url.startsWith("http") }
+                .sortedBy { it.Priority }
+                .take(12)
             var done = 0
             for (src in enabled) {
                 done++
@@ -234,6 +248,170 @@ class EpgEngine(private val storage: AppStorage) {
             return EpgResolution(provProgs, "Provider", "Provider")
         }
         return EpgResolution.EMPTY
+    }
+
+
+    // Fast two-phase EPG schedule search across ALL loaded XMLTV feeds + Provider EPG!
+    // Finds channels that are airing NOW, will air SOON, or recently AIRED a program matching all tokens (e.g. "Boston").
+    fun findMatchingProgramsForChannels(
+        serverId: String,
+        serverOffsetMinutes: Int,
+        channels: List<ChannelItem>,
+        tokens: List<String>
+    ): Map<String, EpgProgram> {
+        if (tokens.isEmpty() || channels.isEmpty()) return emptyMap()
+        val now = System.currentTimeMillis()
+        val shiftMs = serverOffsetMinutes * 60_000L
+
+        fun pickBestMatchingProgram(progs: List<EpgProgram>, extraOffsetMin: Int = 0): EpgProgram? {
+            val checkNow = now - shiftMs - extraOffsetMin * 60_000L
+            var liveHit: EpgProgram? = null
+            var upcomingHit: EpgProgram? = null
+            var recentPastHit: EpgProgram? = null
+
+            for (p in progs) {
+                val hay = "${p.title} ${p.description} ${p.category}".lowercase(Locale.ROOT)
+                if (!tokens.all { hay.contains(it) }) continue
+                when {
+                    p.isLiveAt(checkNow) -> {
+                        liveHit = p
+                        break
+                    }
+                    p.startUtcMs > checkNow -> {
+                        if (upcomingHit == null || p.startUtcMs < upcomingHit.startUtcMs) {
+                            upcomingHit = p
+                        }
+                    }
+                    else -> {
+                        if (recentPastHit == null || p.endUtcMs > recentPastHit.endUtcMs) {
+                            recentPastHit = p
+                        }
+                    }
+                }
+            }
+            return liveHit ?: upcomingHit ?: recentPastHit
+        }
+
+        // Phase 1: Scan loaded XMLTV channels ONCE to find only the XMLTV channels whose schedule matches tokens
+        val matchingXmltvById = HashMap<String, EpgProgram>()
+        val matchingXmltvByNorm = HashMap<String, EpgProgram>()
+        val matchingXmltvByAlias = HashMap<String, EpgProgram>()
+        val matchingXmltvEntries = ArrayList<Pair<IndexedEntry, EpgProgram>>()
+
+        for (srcMap in loadedSources.values) {
+            for (entry in srcMap.values) {
+                val hit = pickBestMatchingProgram(entry.programs) ?: continue
+                val lowId = entry.channelId.lowercase(Locale.ROOT)
+                matchingXmltvById.putIfAbsent(lowId, hit)
+                val cleanId = lowId.substringBefore('.')
+                if (cleanId.isNotEmpty()) matchingXmltvById.putIfAbsent(cleanId, hit)
+
+                val names = if (entry.displayNames.isNotEmpty()) entry.displayNames else listOf(entry.channelId)
+                val country = if (entry.countryCode.isNotEmpty() && !entry.countryCode.equals("ALL", ignoreCase = true)) {
+                    entry.countryCode.uppercase(Locale.ROOT)
+                } else {
+                    ChannelNormalizer.detectCountry(names.first(), "", entry.channelId)
+                }
+                var primaryNorm = ""
+                for (dn in names) {
+                    val norm = ChannelNormalizer.normalize(dn)
+                    if (norm.isEmpty()) continue
+                    if (primaryNorm.isEmpty()) primaryNorm = norm
+                    matchingXmltvByNorm.putIfAbsent(norm, hit)
+                    val alias = ChannelNormalizer.getCanonicalAlias(norm, country)
+                    if (alias.isNotEmpty()) matchingXmltvByAlias.putIfAbsent(alias, hit)
+                }
+                if (primaryNorm.length >= 3 && matchingXmltvEntries.size < 120) {
+                    matchingXmltvEntries.add(
+                        IndexedEntry(
+                            entry = entry,
+                            normalizedName = primaryNorm,
+                            country = country,
+                            numbersKey = ChannelNormalizer.extractNumbersKey(primaryNorm)
+                        ) to hit
+                    )
+                }
+            }
+        }
+
+        val provMap = providerEpg[serverId]
+        val hits = LinkedHashMap<String, EpgProgram>()
+
+        // Phase 2: Match active server channels against provider EPG + matching XMLTV indexes in O(N)
+        for (ch in channels) {
+            // 2a. Manual override
+            val ov = overrides[ch.uniqueKey]
+            if (ov != null && ov.xmltvChannelId.isNotEmpty()) {
+                val m = matchingXmltvById[ov.xmltvChannelId.lowercase(Locale.ROOT)]
+                if (m != null) {
+                    hits[ch.uniqueKey] = m
+                    continue
+                }
+            }
+
+            // 2b. Provider EPG (Stalker bulk/short EPG or Xtream short EPG)
+            val provProgs = provMap?.get(ch.id)
+            if (!provProgs.isNullOrEmpty()) {
+                val m = pickBestMatchingProgram(provProgs)
+                if (m != null) {
+                    hits[ch.uniqueKey] = m
+                    continue
+                }
+            }
+
+            if (matchingXmltvById.isEmpty()) continue
+
+            // 2c. Cached EPG resolution
+            val cached = matchCache[ch.uniqueKey]
+            if (cached != null && cached.matchedXmltvId.isNotEmpty()) {
+                val m = matchingXmltvById[cached.matchedXmltvId.lowercase(Locale.ROOT)]
+                if (m != null) {
+                    hits[ch.uniqueKey] = m
+                    continue
+                }
+            }
+
+            // 2d. Direct tvgId lookup
+            if (ch.tvgId.isNotBlank()) {
+                val low = ch.tvgId.trim().lowercase(Locale.ROOT)
+                val m = matchingXmltvById[low] ?: matchingXmltvById[low.substringBefore('.')]
+                if (m != null) {
+                    hits[ch.uniqueKey] = m
+                    continue
+                }
+            }
+
+            // 2e. Normalized name & canonical alias lookup
+            val normName = ChannelNormalizer.normalize(ch.name)
+            if (normName.isEmpty()) continue
+            val alias = ChannelNormalizer.getCanonicalAlias(normName, ch.countryHint)
+            if (alias.isNotEmpty()) {
+                val m = matchingXmltvByAlias[alias]
+                if (m != null) {
+                    hits[ch.uniqueKey] = m
+                    continue
+                }
+            }
+            val exactNorm = matchingXmltvByNorm[normName]
+            if (exactNorm != null) {
+                hits[ch.uniqueKey] = exactNorm
+                continue
+            }
+
+            // 2f. Fast fuzzy match ONLY against the small set of matching XMLTV channels
+            if (normName.length >= 4 && matchingXmltvEntries.isNotEmpty()) {
+                val qNums = ChannelNormalizer.extractNumbersKey(normName)
+                for ((idxEntry, prog) in matchingXmltvEntries) {
+                    if (idxEntry.numbersKey != qNums) continue
+                    val score = ChannelNormalizer.computeSimilarity(normName, idxEntry.normalizedName, ch.countryHint, idxEntry.country)
+                    if (score >= 0.82) {
+                        hits[ch.uniqueKey] = prog
+                        break
+                    }
+                }
+            }
+        }
+        return hits
     }
 
     private fun pickBest(list: List<XmltvChannelEntry>?, country: String): XmltvChannelEntry? {

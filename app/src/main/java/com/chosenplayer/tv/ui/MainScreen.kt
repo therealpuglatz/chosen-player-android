@@ -557,10 +557,11 @@ private fun LiveTvWorkspace(
     }
 
     val activeServer = connectedServers.firstOrNull { it.profile.id == state.activeServerId } ?: connectedServers.first()
-    val channels = remember(state.activeServerId, state.selectedCategoryId, state.liveSearchQuery, activeServer.liveChannels) {
+    val channels = remember(state.activeServerId, state.selectedCategoryId, state.liveSearchQuery, state.liveSearchEpgHits, activeServer.liveChannels) {
         vm.getDisplayedLiveChannels()
     }
     val timeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
+    val dateTimeFmt = remember { SimpleDateFormat("dd/MM HH:mm", Locale.getDefault()) }
 
     val selectedChannelFocus = remember { FocusRequester() }
 
@@ -602,7 +603,7 @@ private fun LiveTvWorkspace(
             OutlinedTextField(
                 value = state.liveSearchQuery,
                 onValueChange = { vm.setLiveSearch(it) },
-                placeholder = { Text(Loc.t("Search channels...", lang), color = TextMuted, fontSize = 13.sp) },
+                placeholder = { Text(Loc.t("Search channels & EPG (e.g. Boston)...", lang), color = TextMuted, fontSize = 13.sp) },
                 leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = TurqBright) },
                 singleLine = true,
                 colors = OutlinedTextFieldDefaults.colors(
@@ -687,7 +688,8 @@ private fun LiveTvWorkspace(
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
                         text = "${channels.size} ${Loc.t("Channels", lang)}",
@@ -695,14 +697,22 @@ private fun LiveTvWorkspace(
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold
                     )
-                    Text(
-                        text = if (state.liveSearchQuery.isNotBlank()) Loc.t("Searching all categories", lang)
-                        else Loc.t("Long-press OK for Catchup & Record", lang),
-                        color = TurqBright,
-                        fontSize = 10.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (state.liveSearchingEpg) {
+                            CircularProgressIndicator(color = RoyalGold, modifier = Modifier.size(11.dp), strokeWidth = 1.6.dp)
+                        }
+                        Text(
+                            text = if (state.liveSearchQuery.isNotBlank()) Loc.t("Searching channels & EPG", lang)
+                            else Loc.t("Long-press OK for Catchup & Record", lang),
+                            color = TurqBright,
+                            fontSize = 10.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
 
                 if (channels.isEmpty()) {
@@ -783,7 +793,32 @@ private fun LiveTvWorkspace(
                                                 Text("★", color = RoyalGold, fontSize = 13.sp)
                                             }
                                         }
-                                        if (nowProg != null) {
+                                        val searchEpgHit = if (state.liveSearchQuery.isNotBlank()) state.liveSearchEpgHits[ch.uniqueKey] else null
+                                        if (searchEpgHit != null) {
+                                            val isHitLive = searchEpgHit.isLiveAt(nowCheck)
+                                            val isHitFuture = searchEpgHit.startUtcMs > nowCheck
+                                            val badgePrefix = when {
+                                                isHitLive -> "● LIVE ${timeFmt.format(Date(searchEpgHit.startUtcMs))}"
+                                                isHitFuture -> "🕒 ${dateTimeFmt.format(Date(searchEpgHit.startUtcMs))}"
+                                                else -> "↺ ${Loc.t("Aired", lang)} ${dateTimeFmt.format(Date(searchEpgHit.startUtcMs))}"
+                                            }
+                                            Text(
+                                                text = "$badgePrefix · ${searchEpgHit.title}",
+                                                color = if (isHitLive) RoyalGoldLight else TurqBright,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            if (isHitLive) {
+                                                LinearProgressIndicator(
+                                                    progress = { searchEpgHit.progressAt(nowCheck) },
+                                                    color = RoyalGold,
+                                                    trackColor = NavyDeep,
+                                                    modifier = Modifier.fillMaxWidth().height(3.dp)
+                                                )
+                                            }
+                                        } else if (nowProg != null) {
                                             Text(
                                                 text = "${timeFmt.format(Date(nowProg.startUtcMs))} · ${nowProg.title}",
                                                 color = TurqBright,
@@ -1150,8 +1185,9 @@ private fun LiveSportsWorkspace(vm: AppViewModel, state: AppUiState) {
 @Composable
 private fun VodWorkspace(vm: AppViewModel, state: AppUiState) {
     val lang = state.language
-    val activeServer = state.servers.firstOrNull { it.profile.id == state.activeServerId && it.connected }
-        ?: state.servers.firstOrNull { it.connected }
+    val connectedServers = state.servers.filter { it.connected }
+    val activeServer = connectedServers.firstOrNull { it.profile.id == state.activeServerId }
+        ?: connectedServers.firstOrNull()
     if (activeServer == null) {
         EmptyStatePrompt(Loc.t("Connect a server first", lang), Loc.t("Servers", lang)) { vm.setSection(MainSection.SERVERS) }
         return
@@ -1163,6 +1199,17 @@ private fun VodWorkspace(vm: AppViewModel, state: AppUiState) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            if (connectedServers.size > 1) {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    itemsIndexed(connectedServers, key = { idx, s -> "vodsrv_${idx}_${s.profile.id}" }) { _, srv ->
+                        TvActionButton(
+                            text = srv.profile.name,
+                            accentColor = if (srv.profile.id == activeServer.profile.id) TurqAccent else NavySurface,
+                            onClick = { vm.selectActiveServer(srv.profile.id) }
+                        )
+                    }
+                }
+            }
             OutlinedTextField(
                 value = state.vodSearchQuery,
                 onValueChange = { vm.onVodSearchQueryChanged(it) },
@@ -1279,7 +1326,7 @@ private fun VodWorkspace(vm: AppViewModel, state: AppUiState) {
             if (state.vodLoading) {
                 CircularProgressIndicator(color = RoyalGold, modifier = Modifier.align(Alignment.Center))
             } else if (state.vodItems.isEmpty()) {
-                Text(Loc.t("No channels found", lang), color = TextMuted, modifier = Modifier.align(Alignment.Center))
+                Text(Loc.t("No movies available on this server", lang), color = TextMuted, modifier = Modifier.align(Alignment.Center))
             } else {
                 LazyVerticalGrid(
                     columns = GridCells.Adaptive(minSize = 156.dp),
@@ -1332,8 +1379,9 @@ private fun VodWorkspace(vm: AppViewModel, state: AppUiState) {
 @Composable
 private fun SeriesWorkspace(vm: AppViewModel, state: AppUiState) {
     val lang = state.language
-    val activeServer = state.servers.firstOrNull { it.profile.id == state.activeServerId && it.connected }
-        ?: state.servers.firstOrNull { it.connected }
+    val connectedServers = state.servers.filter { it.connected }
+    val activeServer = connectedServers.firstOrNull { it.profile.id == state.activeServerId }
+        ?: connectedServers.firstOrNull()
     if (activeServer == null) {
         EmptyStatePrompt(Loc.t("Connect a server first", lang), Loc.t("Servers", lang)) { vm.setSection(MainSection.SERVERS) }
         return
@@ -1345,6 +1393,17 @@ private fun SeriesWorkspace(vm: AppViewModel, state: AppUiState) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            if (connectedServers.size > 1) {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    itemsIndexed(connectedServers, key = { idx, s -> "sersrv_${idx}_${s.profile.id}" }) { _, srv ->
+                        TvActionButton(
+                            text = srv.profile.name,
+                            accentColor = if (srv.profile.id == activeServer.profile.id) TurqAccent else NavySurface,
+                            onClick = { vm.selectActiveServer(srv.profile.id) }
+                        )
+                    }
+                }
+            }
             OutlinedTextField(
                 value = state.seriesSearchQuery,
                 onValueChange = { vm.onSeriesSearchQueryChanged(it) },
@@ -1461,7 +1520,7 @@ private fun SeriesWorkspace(vm: AppViewModel, state: AppUiState) {
             if (state.seriesLoading) {
                 CircularProgressIndicator(color = RoyalGold, modifier = Modifier.align(Alignment.Center))
             } else if (state.seriesItems.isEmpty()) {
-                Text(Loc.t("No channels found", lang), color = TextMuted, modifier = Modifier.align(Alignment.Center))
+                Text(Loc.t("No series available on this server", lang), color = TextMuted, modifier = Modifier.align(Alignment.Center))
             } else {
                 LazyVerticalGrid(
                     columns = GridCells.Adaptive(minSize = 156.dp),
