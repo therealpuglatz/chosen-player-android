@@ -2,6 +2,8 @@ package com.chosenplayer.tv.player
 
 import android.content.Context
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -70,8 +72,8 @@ class ChosenExoPlayer(private val context: Context) {
     private val streamHttpClient: OkHttpClient = OkHttpClient.Builder()
         .protocols(listOf(Protocol.HTTP_1_1))
         .connectionPool(ConnectionPool(4, 2, TimeUnit.MINUTES))
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .retryOnConnectionFailure(true)
@@ -83,8 +85,8 @@ class ChosenExoPlayer(private val context: Context) {
 
     private val nativeHttpFactory = DefaultHttpDataSource.Factory()
         .setUserAgent(UA_VLC)
-        .setConnectTimeoutMs(15_000)
-        .setReadTimeoutMs(30_000)
+        .setConnectTimeoutMs(12_000)
+        .setReadTimeoutMs(20_000)
         .setAllowCrossProtocolRedirects(true)
 
     @Volatile private var useNativeHttp: Boolean = false
@@ -108,7 +110,7 @@ class ChosenExoPlayer(private val context: Context) {
         .setEnableDecoderFallback(true)
 
     private val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
-        .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(5))
+        .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(2))
 
     private val audioAttrs = AudioAttributes.Builder()
         .setUsage(C.USAGE_MEDIA)
@@ -145,6 +147,24 @@ class ChosenExoPlayer(private val context: Context) {
     private var currentSubtitleLang: String = "he"
     private var currentStartPosMs: Long = 0L
     private var retryStage: Int = 0
+    private var hasRenderedReadyForCurrent: Boolean = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val stallWatchdog = Runnable {
+        if (currentUrl.startsWith("http", ignoreCase = true) && !hasRenderedReadyForCurrent && _state.value.isBuffering) {
+            if (!tryNextFallbackProfile(408)) {
+                showError("Stream timed out — server did not send video data")
+            }
+        }
+    }
+
+    private fun armStallWatchdog() {
+        mainHandler.removeCallbacks(stallWatchdog)
+        mainHandler.postDelayed(stallWatchdog, 11_000L)
+    }
+
+    private fun cancelStallWatchdog() {
+        mainHandler.removeCallbacks(stallWatchdog)
+    }
 
     init {
         exoPlayer.addListener(object : Player.Listener {
@@ -154,10 +174,13 @@ class ChosenExoPlayer(private val context: Context) {
                     _progress.value = _progress.value.copy(durationMs = dur)
                 }
                 if (playbackState == Player.STATE_READY) {
-                    // Stream succeeded — reset error text
+                    hasRenderedReadyForCurrent = true
+                    cancelStallWatchdog()
                     if (_state.value.errorMessage != null) {
                         _state.value = _state.value.copy(errorMessage = null)
                     }
+                } else if (playbackState == Player.STATE_ENDED || playbackState == Player.STATE_IDLE) {
+                    cancelStallWatchdog()
                 }
                 _state.value = _state.value.copy(
                     isBuffering = playbackState == Player.STATE_BUFFERING,
@@ -181,8 +204,9 @@ class ChosenExoPlayer(private val context: Context) {
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                cancelStallWatchdog()
                 val httpCode = extractHttpResponseCode(error)
-                // Automatically retry 401/403/405/404 (and bad HTTP status) across alternate IPTV header/HTTP stacks!
+                // Automatically retry 401/403/405/404/408 across alternate IPTV header/HTTP stacks!
                 if (currentUrl.startsWith("http", ignoreCase = true) && tryNextFallbackProfile(httpCode)) {
                     return
                 }
@@ -211,7 +235,7 @@ class ChosenExoPlayer(private val context: Context) {
     }
 
     private fun tryNextFallbackProfile(httpCode: Int?): Boolean {
-        val isHttpAccessOrMethodErr = httpCode in listOf(401, 403, 404, 405, 406, 429, 500, 502, 503)
+        val isHttpAccessOrMethodErr = httpCode in listOf(401, 403, 404, 405, 406, 408, 429, 500, 502, 503)
         if (!isHttpAccessOrMethodErr && retryStage >= 2) return false
 
         retryStage++
@@ -286,10 +310,12 @@ class ChosenExoPlayer(private val context: Context) {
     }
 
     fun prepareLoading(title: String, subtitle: String, isLive: Boolean) {
+        cancelStallWatchdog()
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
         currentUrl = ""
         retryStage = 0
+        hasRenderedReadyForCurrent = false
         _progress.value = PlayerProgress(0L, 0L)
         _state.value = _state.value.copy(
             title = title,
@@ -304,6 +330,7 @@ class ChosenExoPlayer(private val context: Context) {
     }
 
     fun showError(message: String) {
+        cancelStallWatchdog()
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
         currentUrl = ""
@@ -407,12 +434,16 @@ class ChosenExoPlayer(private val context: Context) {
             itemBuilder.setSubtitleConfigurations(listOf(subCfg))
         }
 
+        hasRenderedReadyForCurrent = false
         _state.value = _state.value.copy(isBuffering = true, errorMessage = null)
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
         exoPlayer.setMediaItem(itemBuilder.build(), startPositionMs)
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
+        if (url.startsWith("http", ignoreCase = true)) {
+            armStallWatchdog()
+        }
     }
 
     fun playLocalFile(file: File, title: String, subtitle: String) {
@@ -454,6 +485,7 @@ class ChosenExoPlayer(private val context: Context) {
     }
 
     fun stop() {
+        cancelStallWatchdog()
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
         currentUrl = ""
@@ -521,6 +553,7 @@ class ChosenExoPlayer(private val context: Context) {
     }
 
     fun release() {
+        cancelStallWatchdog()
         exoPlayer.release()
     }
 }

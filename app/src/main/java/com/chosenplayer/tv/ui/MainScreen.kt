@@ -99,7 +99,6 @@ fun ChosenPlayerAppRoot(
                     recordingsCount = recFiles.size,
                     isRecording = recState.isRecording,
                     compact = isCompactPhone,
-                    onLiveSearchChange = { vm.setLiveSearch(it) },
                     onSelectSection = { vm.setSection(it) }
                 )
 
@@ -122,6 +121,7 @@ fun ChosenPlayerAppRoot(
 
                     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                         when (state.section) {
+                            MainSection.SEARCH -> SearchWorkspace(vm = vm, state = state, recState = recState)
                             MainSection.LIVE_TV -> LiveTvWorkspace(
                                 vm = vm,
                                 state = state,
@@ -323,7 +323,6 @@ private fun NavigationSidebar(
     recordingsCount: Int,
     isRecording: Boolean,
     compact: Boolean,
-    onLiveSearchChange: (String) -> Unit,
     onSelectSection: (MainSection) -> Unit
 ) {
     val lang = state.language
@@ -375,52 +374,13 @@ private fun NavigationSidebar(
 
         Spacer(modifier = Modifier.height(6.dp))
 
-        // Fix #4: Live TV & EPG Global Search placed FIRST on the left sidebar, right below THE CORONATION & above Live TV!
-        OutlinedTextField(
-            value = state.liveSearchQuery,
-            onValueChange = onLiveSearchChange,
-            placeholder = {
-                Text(
-                    text = Loc.t("Search Live & EPG...", lang),
-                    color = TextMuted,
-                    fontSize = 11.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            },
-            leadingIcon = {
-                if (state.liveSearchingEpg) {
-                    CircularProgressIndicator(color = RoyalGold, modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                } else {
-                    Icon(Icons.Default.Search, contentDescription = null, tint = TurqBright, modifier = Modifier.size(18.dp))
-                }
-            },
-            singleLine = true,
-            textStyle = LocalTextStyle.current.copy(fontSize = 12.sp, color = Color.White),
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = RoyalGold,
-                unfocusedBorderColor = NavyBorder,
-                focusedContainerColor = NavySurface,
-                unfocusedContainerColor = NavyPanel,
-                focusedTextColor = Color.White,
-                unfocusedTextColor = TextPrimary,
-                cursorColor = RoyalGold
-            ),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(48.dp)
+        // Dedicated Search button (first item below THE CORONATION, above Live TV — keyboard NEVER pops up on focus!)
+        TvNavRailButton(
+            label = Loc.t("Search", lang),
+            icon = Icons.Default.Search,
+            selected = state.section == MainSection.SEARCH,
+            onClick = { onSelectSection(MainSection.SEARCH) }
         )
-        if (state.liveSearchQuery.isNotEmpty()) {
-            TvActionButton(
-                text = "${Loc.t("Clear", lang)} \"${state.liveSearchQuery.take(12)}\"",
-                icon = Icons.Default.Close,
-                accentColor = NavySurface,
-                modifier = Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 2.dp),
-                onClick = { onLiveSearchChange("") }
-            )
-        }
-
-        Spacer(modifier = Modifier.height(4.dp))
 
         TvNavRailButton(
             label = Loc.t("Live TV", lang),
@@ -560,6 +520,247 @@ private fun TopHeaderStrip(
                 accentColor = NavySurface,
                 onClick = onToggleLanguage
             )
+        }
+    }
+}
+
+// ==================== 0. DEDICATED SEARCH WORKSPACE (CHANNELS + EPG, LIKE LIVE SPORTS) ====================
+
+@Composable
+private fun SearchWorkspace(
+    vm: AppViewModel,
+    state: AppUiState,
+    recState: ActiveRecordingState
+) {
+    val lang = state.language
+    val connectedServers = state.servers.filter { it.connected }
+    if (connectedServers.isEmpty()) {
+        EmptyStatePrompt(
+            message = if (state.servers.isEmpty()) Loc.t("No servers configured", lang) else Loc.t("Connect a server first", lang),
+            buttonText = Loc.t("Servers", lang),
+            onClick = { vm.setSection(MainSection.SERVERS) }
+        )
+        return
+    }
+
+    val activeServer = connectedServers.firstOrNull { it.profile.id == state.activeServerId } ?: connectedServers.first()
+    val hasQuery = state.liveSearchQuery.trim().isNotEmpty()
+    val results = remember(state.activeServerId, state.liveSearchQuery, state.liveSearchEpgHits, activeServer.liveChannels) {
+        if (hasQuery) vm.getDisplayedLiveChannels() else emptyList()
+    }
+    val timeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
+    val dateTimeFmt = remember { SimpleDateFormat("dd/MM HH:mm", Locale.getDefault()) }
+
+    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        // Top Row: Server Switcher (if >1) + Search Field + Clear Button
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            if (connectedServers.size > 1) {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    itemsIndexed(connectedServers, key = { idx, s -> "srchsrv_${idx}_${s.profile.id}" }) { _, srv ->
+                        TvActionButton(
+                            text = srv.profile.name,
+                            accentColor = if (srv.profile.id == activeServer.profile.id) TurqAccent else NavySurface,
+                            onClick = { vm.selectActiveServer(srv.profile.id) }
+                        )
+                    }
+                }
+            }
+
+            OutlinedTextField(
+                value = state.liveSearchQuery,
+                onValueChange = { vm.setLiveSearch(it) },
+                placeholder = { Text(Loc.t("Search channels & EPG (e.g. Boston)...", lang), color = TextMuted, fontSize = 13.sp) },
+                leadingIcon = {
+                    if (state.liveSearchingEpg) {
+                        CircularProgressIndicator(color = RoyalGold, modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(Icons.Default.Search, contentDescription = null, tint = TurqBright)
+                    }
+                },
+                singleLine = true,
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = RoyalGold,
+                    unfocusedBorderColor = NavyBorder,
+                    focusedContainerColor = NavySurface,
+                    unfocusedContainerColor = NavyPanel,
+                    focusedTextColor = Color.White,
+                    unfocusedTextColor = TextPrimary,
+                    cursorColor = RoyalGold
+                ),
+                modifier = Modifier.weight(1f).height(54.dp)
+            )
+
+            if (state.liveSearchQuery.isNotEmpty()) {
+                TvActionButton(
+                    text = Loc.t("Clear", lang),
+                    icon = Icons.Default.Close,
+                    accentColor = NavySurface,
+                    onClick = { vm.setLiveSearch("") }
+                )
+            }
+        }
+
+        // Status strip showing result count & remote tip
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = if (!hasQuery) Loc.t("Type a channel, team, or program name to search", lang)
+                else "${results.size} ${Loc.t("Channels", lang)} · ${Loc.t("Searching channels & EPG", lang)}",
+                color = RoyalGoldLight,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold
+            )
+            if (results.isNotEmpty()) {
+                Text(
+                    text = Loc.t("Press Down after closing keyboard to browse results", lang),
+                    color = TurqBright,
+                    fontSize = 11.sp
+                )
+            }
+        }
+
+        // Full-width Results List directly underneath (no categories pane, just like Live Sports!)
+        if (!hasQuery) {
+            Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(Icons.Default.Search, contentDescription = null, tint = TurqBright.copy(alpha = 0.65f), modifier = Modifier.size(54.dp))
+                    Text(
+                        text = Loc.t("Type a channel, team, or program name to search", lang),
+                        color = TextSecondary,
+                        fontSize = 15.sp
+                    )
+                }
+            }
+        } else if (results.isEmpty() && !state.liveSearchingEpg) {
+            Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Text(Loc.t("No channels found", lang), color = TextMuted, fontSize = 15.sp)
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                itemsIndexed(results, key = { idx, ch -> "srch_${idx}_${ch.uniqueKey}" }) { _, ch ->
+                    val isFav = ch.uniqueKey in state.favorites
+                    val isRec = recState.isRecording && recState.channelKey == ch.uniqueKey
+                    val epg = remember(ch.uniqueKey, state.epgRevision) {
+                        vm.epgEngine.resolve(activeServer.profile.epgOffsetMinutes, ch)
+                    }
+                    val nowCheck = System.currentTimeMillis() - epg.effectiveOffset(activeServer.profile.epgOffsetMinutes) * 60_000L
+                    val nowProg = epg.programs.firstOrNull { it.isLiveAt(nowCheck) }
+                    val epgHit = state.liveSearchEpgHits[ch.uniqueKey]
+
+                    TvFocusCardStateful(
+                        onClick = { vm.playChannel(ch, goFullscreen = true) },
+                        onLongClick = { vm.openChannelContextMenu(ch) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { focused ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            if (ch.logoUrl.isNotBlank()) {
+                                AsyncImage(
+                                    model = ch.logoUrl,
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(NavyDeep)
+                                )
+                            } else {
+                                Icon(Icons.Default.LiveTv, contentDescription = null, tint = TurqBright, modifier = Modifier.size(28.dp))
+                            }
+
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    TvMarqueeText(
+                                        text = ch.name,
+                                        isFocused = focused,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 15.sp,
+                                        modifier = Modifier.weight(1f, fill = false)
+                                    )
+                                    if (isRec) Text("● REC", color = DangerRed, fontSize = 11.sp, fontWeight = FontWeight.Black)
+                                    if (ch.hasArchive) Text("↺", color = TurqBright, fontSize = 13.sp, fontWeight = FontWeight.ExtraBold)
+                                    if (isFav) Text("★", color = RoyalGold, fontSize = 13.sp)
+                                }
+                                if (ch.categoryName.isNotBlank()) {
+                                    Text(
+                                        text = ch.categoryName,
+                                        color = TextMuted,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+
+                            Column(modifier = Modifier.weight(1.45f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                if (epgHit != null) {
+                                    val isHitLive = epgHit.isLiveAt(nowCheck)
+                                    val isHitFuture = epgHit.startUtcMs > nowCheck
+                                    val badge = when {
+                                        isHitLive -> "● LIVE ${timeFmt.format(Date(epgHit.startUtcMs))}–${timeFmt.format(Date(epgHit.endUtcMs))}"
+                                        isHitFuture -> "🕒 ${dateTimeFmt.format(Date(epgHit.startUtcMs))}"
+                                        else -> "↺ ${Loc.t("Aired", lang)} ${dateTimeFmt.format(Date(epgHit.startUtcMs))}"
+                                    }
+                                    TvMarqueeText(
+                                        text = epgHit.title,
+                                        isFocused = focused,
+                                        color = if (isHitLive) RoyalGoldLight else TurqBright,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontSize = 14.sp
+                                    )
+                                    Text(badge, color = TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                    if (isHitLive) {
+                                        LinearProgressIndicator(
+                                            progress = { epgHit.progressAt(nowCheck) },
+                                            color = RoyalGold,
+                                            trackColor = NavyDeep,
+                                            modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(3.dp))
+                                        )
+                                    }
+                                } else if (nowProg != null) {
+                                    TvMarqueeText(
+                                        text = "● ${nowProg.title}",
+                                        isFocused = focused,
+                                        color = TurqBright,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 14.sp
+                                    )
+                                    Text(
+                                        text = "${timeFmt.format(Date(nowProg.startUtcMs))} – ${timeFmt.format(Date(nowProg.endUtcMs))}",
+                                        color = RoyalGoldLight,
+                                        fontSize = 11.sp
+                                    )
+                                } else {
+                                    Text(Loc.t("No guide data", lang), color = TextMuted, fontSize = 12.sp)
+                                }
+                            }
+
+                            Icon(Icons.Default.PlayArrow, contentDescription = null, tint = RoyalGold)
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -2160,14 +2361,14 @@ private fun SettingsWorkspace(vm: AppViewModel, state: AppUiState) {
         SettingsCard(title = Loc.t("Language", lang)) {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 TvActionButton(
-                    text = "English (LTR)",
+                    text = "English",
                     icon = Icons.Default.Language,
                     accentColor = if (lang == "en") RoyalGold else NavySurface,
                     contentColor = if (lang == "en") NavyDeep else Color.White,
                     onClick = { vm.setLanguage("en") }
                 )
                 TvActionButton(
-                    text = "עברית (RTL)",
+                    text = "עברית",
                     icon = Icons.Default.Language,
                     accentColor = if (lang == "he") RoyalGold else NavySurface,
                     contentColor = if (lang == "he") NavyDeep else Color.White,

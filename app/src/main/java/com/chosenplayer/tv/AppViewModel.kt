@@ -26,6 +26,7 @@ import java.io.File
 import java.util.Locale
 
 enum class MainSection {
+    SEARCH,
     LIVE_TV,
     LIVE_SPORTS,
     VOD,
@@ -611,12 +612,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val trimmed = q.trim()
         liveEpgSearchJob?.cancel()
 
-        // If user types in the left sidebar Live Search while on another tab, jump straight to Live TV!
-        val nextSection = if (trimmed.isNotEmpty() && _ui.value.section != MainSection.LIVE_TV) {
-            MainSection.LIVE_TV
-        } else {
-            _ui.value.section
-        }
+        val nextSection = _ui.value.section
 
         if (trimmed.length < 2) {
             _ui.value = _ui.value.copy(
@@ -1268,7 +1264,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             seriesSearchQuery = query,
             seriesSearching = true,
             seriesSuggestions = instantLocal.take(12),
-            seriesItems = if (instantLocal.isNotEmpty()) instantLocal else _ui.value.seriesItems
+            seriesItems = instantLocal
         )
         seriesSuggestJob = viewModelScope.launch {
             delay(220)

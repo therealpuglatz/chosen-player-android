@@ -42,6 +42,7 @@ class StalkerProvider(
     @Volatile private var cachedLive: List<ChannelItem> = emptyList()
     private val knownVod = LinkedHashMap<String, VodItem>()
     private val knownSeries = LinkedHashMap<String, SeriesItem>()
+    @Volatile private var seriesUsesVodModule: Boolean = false
 
     companion object {
         private const val MAG_UA = "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3"
@@ -299,13 +300,18 @@ class StalkerProvider(
             rows = runCatching { extractArray(callJs(type, "get_genres")) }.getOrDefault(emptyList())
         }
         // Fallback for portals that keep Series categories inside type="vod"
-        if (rows.isEmpty() && mediaType == "series") {
-            val vodRows = runCatching { extractArray(callJs("vod", "get_categories")) }.getOrDefault(emptyList())
-            rows = vodRows.filter { r ->
-                val t = r.optString("title", r.optString("name", "")).lowercase(Locale.ROOT)
-                val al = r.optString("alias", "").lowercase(Locale.ROOT)
-                t.contains("series") || t.contains("tv show") || t.contains("tv-show") ||
-                    t.contains("סדרות") || al.contains("series")
+        if (mediaType == "series") {
+            if (rows.isNotEmpty()) {
+                seriesUsesVodModule = false
+            } else {
+                val vodRows = runCatching { extractArray(callJs("vod", "get_categories")) }.getOrDefault(emptyList())
+                rows = vodRows.filter { r ->
+                    val t = r.optString("title", r.optString("name", "")).lowercase(Locale.ROOT)
+                    val al = r.optString("alias", "").lowercase(Locale.ROOT)
+                    t.contains("series") || t.contains("tv show") || t.contains("tv-show") ||
+                        t.contains("סדרות") || al.contains("series")
+                }
+                if (rows.isNotEmpty()) seriesUsesVodModule = true
             }
         }
 
@@ -513,7 +519,9 @@ class StalkerProvider(
             val total = (js as? JSONObject)?.optInt("total_items", 0) ?: 0
             for (r in rows) {
                 if (requireSeriesFlag) {
-                    val isSer = r.optString("is_series", "0") == "1" || r.optInt("is_series", 0) == 1
+                    val isSer = r.optString("is_series", "0") == "1" ||
+                        r.optInt("is_series", 0) == 1 ||
+                        (r.optJSONArray("series")?.length() ?: 0) > 0
                     if (!isSer) continue
                 }
                 mapSeries(r)?.let {
@@ -541,29 +549,43 @@ class StalkerProvider(
         }
 
         suspend fun tryAllVariants(): Pair<List<SeriesItem>, Boolean> {
+            val primaryType = if (seriesUsesVodModule) "vod" else "series"
+            val secondaryType = if (seriesUsesVodModule) "series" else "vod"
+
+            // If series live in VOD categories, query type=vod directly for specific categories (and is_series=1 for All)
             for (c in catCandidates) {
-                val r1 = fetchSeriesPages("series", c, page, withZeroIds = false, requireSeriesFlag = false)
-                if (r1.first.isNotEmpty()) return r1
-                val r2 = fetchSeriesPages("series", c, page, withZeroIds = true, requireSeriesFlag = false)
-                if (r2.first.isNotEmpty()) return r2
+                val reqFlag = primaryType == "vod" && isAll
+                val r1 = fetchSeriesPages(primaryType, c, page, withZeroIds = false, requireSeriesFlag = reqFlag)
+                if (r1.first.isNotEmpty()) {
+                    // Verify category filter wasn't ignored by the portal when a specific category was requested
+                    val matchesRequestedCat = isAll || r1.first.any { it.categoryId.isEmpty() || it.categoryId == c }
+                    if (matchesRequestedCat) return r1
+                }
+                val r2 = fetchSeriesPages(primaryType, c, page, withZeroIds = true, requireSeriesFlag = reqFlag)
+                if (r2.first.isNotEmpty()) {
+                    val matchesRequestedCat = isAll || r2.first.any { it.categoryId.isEmpty() || it.categoryId == c }
+                    if (matchesRequestedCat) return r2
+                }
             }
-            // Fallback for portals that require a concrete series category ID
+
             if (isAll && seriesCatMap.isNotEmpty()) {
                 val fallback = ArrayList<SeriesItem>()
                 val seen = HashSet<String>()
                 for (realCat in seriesCatMap.keys.take(3)) {
-                    val r = fetchSeriesPages("series", realCat, 1, withZeroIds = false, requireSeriesFlag = false).first.ifEmpty {
-                        fetchSeriesPages("series", realCat, 1, withZeroIds = true, requireSeriesFlag = false).first
+                    val r = fetchSeriesPages(primaryType, realCat, 1, withZeroIds = false, requireSeriesFlag = false).first.ifEmpty {
+                        fetchSeriesPages(primaryType, realCat, 1, withZeroIds = true, requireSeriesFlag = false).first
                     }
                     for (it in r) if (seen.add(it.id)) fallback.add(it)
                     if (fallback.size >= 40) break
                 }
                 if (fallback.isNotEmpty()) return fallback to true
             }
-            // Fallback for portals that keep series inside type=vod with is_series=1
+
+            // Secondary module fallback
             for (c in catCandidates) {
-                val rVod = fetchSeriesPages("vod", c, page, withZeroIds = false, requireSeriesFlag = true)
-                if (rVod.first.isNotEmpty()) return rVod
+                val reqFlag = secondaryType == "vod" && isAll
+                val rAlt = fetchSeriesPages(secondaryType, c, page, withZeroIds = false, requireSeriesFlag = reqFlag)
+                if (rAlt.first.isNotEmpty()) return rAlt
             }
             return emptyList<SeriesItem>() to false
         }
@@ -693,7 +715,10 @@ class StalkerProvider(
                 if (rows.isEmpty()) break
                 var matchedOnPage = 0
                 for (r in rows) {
-                    val isSer = r.optString("is_series", "0") == "1" || r.optInt("is_series", 0) == 1
+                    val isSer = r.optString("is_series", "0") == "1" ||
+                        r.optInt("is_series", 0) == 1 ||
+                        (r.optJSONArray("series")?.length() ?: 0) > 0 ||
+                        seriesCatMap.containsKey(r.optString("category_id", r.optString("cat_id", "")))
                     if (!isSer) continue
                     val item = mapSeries(r) ?: continue
                     synchronized(knownSeries) { knownSeries[item.id] = item }
@@ -718,8 +743,9 @@ class StalkerProvider(
     }
 
     private fun isRowValidSeasonForSeries(r: JSONObject, seriesId: String): Boolean {
-        if (r.optString("is_season", "0") == "1" || r.optInt("is_season", 0) == 1) return true
         val vid = r.optString("video_id", r.optString("movie_id", "")).trim()
+        if (vid.isNotEmpty() && vid != seriesId) return false
+        if (r.optString("is_season", "0") == "1" || r.optInt("is_season", 0) == 1) return true
         if (vid.isNotEmpty() && vid == seriesId) return true
         val rid = r.optString("id", "").trim()
         if (rid.startsWith("$seriesId:") || rid == seriesId) return true
@@ -972,17 +998,17 @@ class StalkerProvider(
             arrayOf(
                 "cmd" to cleanCmd,
                 "series" to seriesNum,
-                "forced_storage" to "undefined",
-                "disable_ad" to "0",
-                "download" to "0"
-            ),
-            arrayOf(
-                "cmd" to cleanCmd,
-                "series" to seriesNum,
                 "forced_storage" to "0",
                 "disable_ad" to "0",
                 "download" to "0",
                 "force_ch_link_check" to "0"
+            ),
+            arrayOf(
+                "cmd" to cleanCmd,
+                "series" to seriesNum,
+                "forced_storage" to "undefined",
+                "disable_ad" to "0",
+                "download" to "0"
             ),
             if (seriesNum.isNotEmpty()) arrayOf("cmd" to cleanCmd, "series" to seriesNum)
             else arrayOf("cmd" to cleanCmd)
@@ -991,7 +1017,7 @@ class StalkerProvider(
         for (args in attempts) {
             val js = runCatching { callJs(type, "create_link", *args) }.getOrNull() ?: continue
             val raw = when (js) {
-                is JSONObject -> js.optString("cmd", "").trim()
+                is JSONObject -> js.optString("cmd", "").trim().ifEmpty { js.optString("url", "").trim() }
                 is String -> js.trim()
                 else -> ""
             }
@@ -1070,9 +1096,13 @@ class StalkerProvider(
 
         suspend fun resolveAttempt(): String {
             val rawCmd = item.cmd.trim()
+            val isConcreteFileOrUrlCmd = rawCmd.contains("http://", ignoreCase = true) ||
+                rawCmd.contains("https://", ignoreCase = true) ||
+                rawCmd.contains("/media/file_", ignoreCase = true) ||
+                (rawCmd.length >= 16 && !rawCmd.contains('/') && !rawCmd.contains(' '))
 
-            // 1. Direct create_link using the movie's own cmd (works on classic Stalker & base64 Ministra cmds)
-            if (rawCmd.isNotEmpty()) {
+            // 1. If the movie row already carries a concrete stream/file/base64 cmd (e.g. classic /c/ portals), resolve it directly!
+            if (isConcreteFileOrUrlCmd) {
                 val u = tryCreateLink("vod", rawCmd, "")
                 if (u.isNotEmpty()) return u
                 val direct = extractHttpUrl(rawCmd)
@@ -1081,13 +1111,7 @@ class StalkerProvider(
                 if (b64.isNotEmpty()) return b64
             }
 
-            // 2. Classic Stalker /media/file_<movie_id>.mpg BEFORE calling get_ordered_list(movie_id)
-            if (item.id.isNotBlank()) {
-                val u = tryCreateLink("vod", "/media/file_${item.id}.mpg", "")
-                if (u.isNotEmpty()) return u
-            }
-
-            // 3. Ministra v5+ movie_id -> file list lookup, STRICTLY rejecting catalog dumps (prevents playing Movie #1!)
+            // 2. Ministra v5.x (/stalker_portal/c) official STB flow: query file list via movie_id BEFORE guessing /media/file_<movie_id>.mpg!
             val fileRows = runCatching {
                 extractArray(callJs("vod", "get_ordered_list", "movie_id" to item.id, "season_id" to "0", "episode_id" to "0", "p" to "1"))
             }.getOrDefault(emptyList())
@@ -1096,8 +1120,15 @@ class StalkerProvider(
                 val matchingFiles = fileRows.filter { r ->
                     val vId = r.optString("video_id", r.optString("movie_id", "")).trim()
                     val rId = r.optString("id", "").trim()
-                    vId == item.id || rId == item.id || rId.startsWith("${item.id}:") ||
-                        r.optString("is_file", "0") == "1" || (!r.has("category_id") && !r.has("screenshot_uri"))
+                    (vId.isEmpty() || vId == item.id) && (
+                        vId == item.id ||
+                            rId == item.id ||
+                            rId.startsWith("${item.id}:") ||
+                            r.optString("is_file", "0") == "1" ||
+                            r.optInt("is_file", 0) == 1 ||
+                            (!r.has("category_id") && !r.has("screenshot_uri")) ||
+                            (fileRows.size == 1 && !r.has("category_id"))
+                        )
                 }
                 for (row in matchingFiles) {
                     val fCmd = row.optString("cmd", "").trim()
@@ -1107,12 +1138,28 @@ class StalkerProvider(
                         if (u.isNotEmpty()) return u
                         val direct = extractHttpUrl(fCmd)
                         if (direct.isNotEmpty()) return direct
+                        val b64 = tryDecodeBase64CmdUrl(fCmd)
+                        if (b64.isNotEmpty()) return b64
                     }
                     if (fId.isNotEmpty()) {
                         val u = tryCreateLink("vod", "/media/file_$fId.mpg", "")
                         if (u.isNotEmpty()) return u
                     }
                 }
+            }
+
+            // 3. Try rawCmd if it was a non-file container cmd (like /media/12345.mpg)
+            if (rawCmd.isNotEmpty() && !isConcreteFileOrUrlCmd) {
+                val u = tryCreateLink("vod", rawCmd, "")
+                if (u.isNotEmpty()) return u
+                val direct = extractHttpUrl(rawCmd)
+                if (direct.isNotEmpty()) return direct
+            }
+
+            // 4. Classic Stalker fallback using movie_id directly
+            if (item.id.isNotBlank()) {
+                val u = tryCreateLink("vod", "/media/file_${item.id}.mpg", "")
+                if (u.isNotEmpty()) return u
             }
 
             return ""

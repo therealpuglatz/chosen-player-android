@@ -134,6 +134,8 @@ object Loc {
         "Search Live & EPG..." to "חיפוש ערוצים ו-EPG...",
         "Loading server..." to "מתחבר וטוען ערוצים...",
         "Retrying playback..." to "מנסה פרופיל ניגון חלופי...",
+        "Type a channel, team, or program name to search" to "הקלד שם ערוץ, קבוצה או תוכנית לחיפוש (כולל לוח שידורים)",
+        "Press Down after closing keyboard to browse results" to "סגור את המקלדת ולחץ למטה בשלט כדי לבחור מהתוצאות",
         "Fit" to "התאם למסך",
         "Stretch" to "מתיחה מלאה",
         "Zoom" to "זום (מילוי)"
