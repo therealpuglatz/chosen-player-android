@@ -131,6 +131,9 @@ object Loc {
         "Searching..." to "מחפש...",
         "No matching series found" to "לא נמצאו סדרות תואמות",
         "No matching movies found" to "לא נמצאו סרטים תואמים",
+        "Search Live & EPG..." to "חיפוש ערוצים ו-EPG...",
+        "Loading server..." to "מתחבר וטוען ערוצים...",
+        "Retrying playback..." to "מנסה פרופיל ניגון חלופי...",
         "Fit" to "התאם למסך",
         "Stretch" to "מתיחה מלאה",
         "Zoom" to "זום (מילוי)"

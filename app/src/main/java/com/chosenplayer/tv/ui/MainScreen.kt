@@ -99,6 +99,7 @@ fun ChosenPlayerAppRoot(
                     recordingsCount = recFiles.size,
                     isRecording = recState.isRecording,
                     compact = isCompactPhone,
+                    onLiveSearchChange = { vm.setLiveSearch(it) },
                     onSelectSection = { vm.setSection(it) }
                 )
 
@@ -322,6 +323,7 @@ private fun NavigationSidebar(
     recordingsCount: Int,
     isRecording: Boolean,
     compact: Boolean,
+    onLiveSearchChange: (String) -> Unit,
     onSelectSection: (MainSection) -> Unit
 ) {
     val lang = state.language
@@ -372,6 +374,53 @@ private fun NavigationSidebar(
         }
 
         Spacer(modifier = Modifier.height(6.dp))
+
+        // Fix #4: Live TV & EPG Global Search placed FIRST on the left sidebar, right below THE CORONATION & above Live TV!
+        OutlinedTextField(
+            value = state.liveSearchQuery,
+            onValueChange = onLiveSearchChange,
+            placeholder = {
+                Text(
+                    text = Loc.t("Search Live & EPG...", lang),
+                    color = TextMuted,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            },
+            leadingIcon = {
+                if (state.liveSearchingEpg) {
+                    CircularProgressIndicator(color = RoyalGold, modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                } else {
+                    Icon(Icons.Default.Search, contentDescription = null, tint = TurqBright, modifier = Modifier.size(18.dp))
+                }
+            },
+            singleLine = true,
+            textStyle = LocalTextStyle.current.copy(fontSize = 12.sp, color = Color.White),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = RoyalGold,
+                unfocusedBorderColor = NavyBorder,
+                focusedContainerColor = NavySurface,
+                unfocusedContainerColor = NavyPanel,
+                focusedTextColor = Color.White,
+                unfocusedTextColor = TextPrimary,
+                cursorColor = RoyalGold
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+        )
+        if (state.liveSearchQuery.isNotEmpty()) {
+            TvActionButton(
+                text = "${Loc.t("Clear", lang)} "${state.liveSearchQuery.take(12)}"",
+                icon = Icons.Default.Close,
+                accentColor = NavySurface,
+                modifier = Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 2.dp),
+                onClick = { onLiveSearchChange("") }
+            )
+        }
+
+        Spacer(modifier = Modifier.height(4.dp))
 
         TvNavRailButton(
             label = Loc.t("Live TV", lang),
@@ -532,17 +581,42 @@ private fun LiveTvWorkspace(
     if (connectedServers.isEmpty()) {
         LaunchedEffect(Unit) { onPreviewBoundsChanged(null) }
         if (state.autoConnectingOnStartup || state.servers.any { it.busy }) {
+            val busySrv = state.servers.firstOrNull { it.busy }
+            val prog = (busySrv?.connectProgress ?: 0.15f).coerceIn(0.05f, 1.0f)
+            val pct = (prog * 100).toInt()
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Column(
+                    modifier = Modifier
+                        .widthIn(min = 340.dp, max = 500.dp)
+                        .background(NavyPanel, RoundedCornerShape(16.dp))
+                        .border(1.5.dp, RoyalGold.copy(alpha = 0.65f), RoundedCornerShape(16.dp))
+                        .padding(24.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    CircularProgressIndicator(color = RoyalGold, modifier = Modifier.size(44.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        CircularProgressIndicator(color = RoyalGold, modifier = Modifier.size(28.dp), strokeWidth = 3.dp)
+                        Text(
+                            text = "${busySrv?.profile?.name ?: Loc.t("Loading server...", lang)}  ·  $pct%",
+                            color = Color.White,
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
+                    LinearProgressIndicator(
+                        progress = { prog },
+                        color = RoyalGold,
+                        trackColor = NavyDeep,
+                        modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp))
+                    )
                     Text(
-                        text = state.statusBanner.ifBlank { Loc.t("Connecting...", lang) },
-                        color = TextPrimary,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold
+                        text = busySrv?.statusText?.ifBlank { state.statusBanner } ?: Loc.t("Connecting...", lang),
+                        color = TurqBright,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold
                     )
                 }
             }
@@ -583,46 +657,36 @@ private fun LiveTvWorkspace(
     }
 
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            if (connectedServers.size > 1) {
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    itemsIndexed(connectedServers, key = { idx, s -> "${idx}_${s.profile.id}" }) { _, srv ->
-                        TvActionButton(
-                            text = srv.profile.name,
-                            accentColor = if (srv.profile.id == activeServer.profile.id) TurqAccent else NavySurface,
-                            onClick = { vm.selectActiveServer(srv.profile.id) }
-                        )
+        if (connectedServers.size > 1 || state.liveSearchQuery.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (connectedServers.size > 1) {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.weight(1f, fill = false)
+                    ) {
+                        itemsIndexed(connectedServers, key = { idx, s -> "${idx}_${s.profile.id}" }) { _, srv ->
+                            TvActionButton(
+                                text = srv.profile.name,
+                                accentColor = if (srv.profile.id == activeServer.profile.id) TurqAccent else NavySurface,
+                                onClick = { vm.selectActiveServer(srv.profile.id) }
+                            )
+                        }
                     }
                 }
-            }
-
-            OutlinedTextField(
-                value = state.liveSearchQuery,
-                onValueChange = { vm.setLiveSearch(it) },
-                placeholder = { Text(Loc.t("Search channels & EPG (e.g. Boston)...", lang), color = TextMuted, fontSize = 13.sp) },
-                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = TurqBright) },
-                singleLine = true,
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = RoyalGold,
-                    unfocusedBorderColor = NavyBorder,
-                    focusedTextColor = Color.White,
-                    unfocusedTextColor = TextPrimary,
-                    cursorColor = RoyalGold
-                ),
-                modifier = Modifier.weight(1f).height(50.dp)
-            )
-
-            if (state.liveSearchQuery.isNotEmpty()) {
-                TvActionButton(
-                    text = Loc.t("Clear", lang),
-                    icon = Icons.Default.Close,
-                    accentColor = NavySurface,
-                    onClick = { vm.setLiveSearch("") }
-                )
+                if (state.liveSearchQuery.isNotEmpty()) {
+                    Text(
+                        text = "🔍 "${state.liveSearchQuery.trim()}" (${channels.size})",
+                        color = RoyalGoldLight,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         }
 
@@ -2008,8 +2072,26 @@ private fun ServersWorkspace(vm: AppViewModel, state: AppUiState) {
                                 )
                             }
                             if (st.busy) {
-                                CircularProgressIndicator(color = RoyalGold, modifier = Modifier.size(22.dp))
+                                val pct = (st.connectProgress.coerceIn(0.05f, 1.0f) * 100).toInt()
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text("$pct%", color = RoyalGoldLight, fontSize = 13.sp, fontWeight = FontWeight.ExtraBold)
+                                    CircularProgressIndicator(color = RoyalGold, modifier = Modifier.size(20.dp), strokeWidth = 2.5.dp)
+                                }
                             }
+                        }
+                        if (st.busy) {
+                            LinearProgressIndicator(
+                                progress = { st.connectProgress.coerceIn(0.05f, 1.0f) },
+                                color = RoyalGold,
+                                trackColor = NavyDeep,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(4.dp))
+                            )
                         }
 
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

@@ -1,5 +1,7 @@
 package com.chosenplayer.tv.sources
 
+import android.util.Base64
+
 import com.chosenplayer.tv.epg.ChannelNormalizer
 import com.chosenplayer.tv.model.*
 import kotlinx.coroutines.Dispatchers
@@ -113,10 +115,8 @@ class StalkerProvider(
     }
 
     private fun buildStreamHeaders(): Map<String, String> {
-        val map = LinkedHashMap<String, String>()
-        map["User-Agent"] = MAG_UA
-        map["X-User-Agent"] = "Model: MAG250; Link: WiFi"
-        return map
+        // Include portal Referer/Cookie/Authorization so ChosenExoPlayer's retry ladder can use them if CDN demands portal auth
+        return buildHeaders()
     }
 
     private suspend fun callJs(type: String, action: String, vararg params: Pair<String, String>): Any? =
@@ -297,6 +297,16 @@ class StalkerProvider(
         // Some portals expose VOD/Series categories under get_genres instead of get_categories
         if (rows.isEmpty() && mediaType != "live") {
             rows = runCatching { extractArray(callJs(type, "get_genres")) }.getOrDefault(emptyList())
+        }
+        // Fallback for portals that keep Series categories inside type="vod"
+        if (rows.isEmpty() && mediaType == "series") {
+            val vodRows = runCatching { extractArray(callJs("vod", "get_categories")) }.getOrDefault(emptyList())
+            rows = vodRows.filter { r ->
+                val t = r.optString("title", r.optString("name", "")).lowercase(Locale.ROOT)
+                val al = r.optString("alias", "").lowercase(Locale.ROOT)
+                t.contains("series") || t.contains("tv show") || t.contains("tv-show") ||
+                    t.contains("סדרות") || al.contains("series")
+            }
         }
 
         val list = ArrayList<CategoryInfo>()
@@ -707,25 +717,66 @@ class StalkerProvider(
             .take(150)
     }
 
+    private fun isRowValidSeasonForSeries(r: JSONObject, seriesId: String): Boolean {
+        if (r.optString("is_season", "0") == "1" || r.optInt("is_season", 0) == 1) return true
+        val vid = r.optString("video_id", r.optString("movie_id", "")).trim()
+        if (vid.isNotEmpty() && vid == seriesId) return true
+        val rid = r.optString("id", "").trim()
+        if (rid.startsWith("$seriesId:") || rid == seriesId) return true
+        if (r.optJSONArray("series") != null && r.optJSONArray("series")!!.length() > 0 && !r.has("category_id")) return true
+        val nameLow = r.optString("name", r.optString("title", "")).lowercase(Locale.ROOT)
+        if (nameLow.contains("season") || nameLow.contains("עונה") || Regex("^s\\d{1,2}\\b").containsMatchIn(nameLow)) {
+            if (!r.has("rating_imdb") || vid == seriesId || rid.startsWith("$seriesId:")) return true
+        }
+        return false
+    }
+
+    private fun isLikelyCatalogDump(rows: List<JSONObject>, targetMovieId: String): Boolean {
+        if (rows.isEmpty()) return false
+        // If any row explicitly points to our targetMovieId, it's NOT a catalog dump
+        if (rows.any { r ->
+                val v = r.optString("video_id", r.optString("movie_id", "")).trim()
+                val rid = r.optString("id", "").trim()
+                v == targetMovieId || rid.startsWith("$targetMovieId:") || r.optString("is_season", "0") == "1" || r.optString("is_episode", "0") == "1"
+            }
+        ) return false
+        // Catalog dumps have multiple items with category_id / screenshot_uri / rating_imdb and unrelated IDs
+        val catalogLikeCount = rows.count { r ->
+            val rid = r.optString("id", "").trim()
+            rid != targetMovieId && (r.has("category_id") || r.has("screenshot_uri") || r.has("rating_imdb"))
+        }
+        return catalogLikeCount >= 2 && catalogLikeCount * 2 >= rows.size
+    }
+
     override suspend fun getSeasons(series: SeriesItem): List<SeasonItem> {
         var rows = runCatching {
             extractArray(callJs("series", "get_ordered_list", "movie_id" to series.id, "season_id" to "0", "episode_id" to "0", "p" to "1", "sortby" to "added"))
         }.getOrDefault(emptyList())
+        if (isLikelyCatalogDump(rows, series.id)) rows = emptyList()
+
         if (rows.isEmpty()) {
-            rows = runCatching {
+            val vodRows = runCatching {
                 extractArray(callJs("vod", "get_ordered_list", "movie_id" to series.id, "season_id" to "0", "episode_id" to "0", "p" to "1", "sortby" to "added"))
             }.getOrDefault(emptyList())
+            if (!isLikelyCatalogDump(vodRows, series.id)) {
+                rows = vodRows
+            }
+        }
+
+        // Also filter strictly if there are mixed rows
+        val validRows = rows.filter { isRowValidSeasonForSeries(it, series.id) }.ifEmpty {
+            if (!isLikelyCatalogDump(rows, series.id)) rows else emptyList()
         }
 
         val out = ArrayList<SeasonItem>()
-        rows.forEachIndexed { idx, r ->
+        validRows.forEachIndexed { idx, r ->
             val rawId = r.optString("id", "").trim()
             val seasonId = rawId.ifEmpty { "s_${series.id}_${idx + 1}" }
             val name = SharedHttp.pickCleanTitle(r.optString("name", ""), r.optString("title", ""), fallback = "Season ${idx + 1}")
             val num = r.optInt("season_number", 0).takeIf { it > 0 }
                 ?: Regex("\\d+").find(name)?.value?.toIntOrNull()
                 ?: (idx + 1)
-            val seasonCmd = r.optString("cmd", "").trim()
+            val seasonCmd = r.optString("cmd", "").trim().ifEmpty { series.cmd.trim() }
 
             val preloaded = ArrayList<EpisodeItem>()
             val rawSeriesArr = r.optJSONArray("series")
@@ -780,6 +831,21 @@ class StalkerProvider(
                 )
             )
         }
+
+        // If portal returned no nested seasons but the series itself has a direct cmd, expose it cleanly as Season 1
+        if (out.isEmpty() && series.cmd.isNotBlank()) {
+            val directEp = EpisodeItem(
+                serverId = serverId,
+                seriesId = series.id,
+                seasonNumber = 1,
+                episodeNumber = 1,
+                id = series.id,
+                title = series.name,
+                cmd = series.cmd.trim()
+            )
+            out.add(SeasonItem(id = "1", seasonNumber = 1, name = "Season 1 (1)", cmd = series.cmd.trim(), preloadedEpisodes = listOf(directEp)))
+        }
+
         return out
     }
 
@@ -795,7 +861,7 @@ class StalkerProvider(
                         callJs(reqType, "get_ordered_list", "movie_id" to series.id, "season_id" to season.id, "episode_id" to "0", "p" to page.toString(), "sortby" to "added")
                     )
                 }.getOrDefault(emptyList())
-                if (rows.isEmpty()) break
+                if (rows.isEmpty() || isLikelyCatalogDump(rows, series.id)) break
                 var added = 0
                 rows.forEachIndexed { idx, r ->
                     if (r.optString("is_season", "0") == "1") return@forEachIndexed
@@ -984,42 +1050,72 @@ class StalkerProvider(
         return url to buildStreamHeaders()
     }
 
+    private fun tryDecodeBase64CmdUrl(rawCmd: String): String {
+        val s = rawCmd.trim()
+        if (s.length < 12 || s.contains("://") || s.contains('/')) return ""
+        return runCatching {
+            val decoded = String(Base64.decode(s, Base64.DEFAULT), Charsets.UTF_8).trim()
+            val direct = extractHttpUrl(decoded)
+            if (direct.isNotEmpty()) return direct
+            if (decoded.startsWith("{")) {
+                val obj = JSONObject(decoded)
+                val inner = obj.optString("cmd", obj.optString("url", ""))
+                extractHttpUrl(inner)
+            } else ""
+        }.getOrDefault("")
+    }
+
     override suspend fun resolveVodUrl(item: VodItem): Pair<String, Map<String, String>> {
         val headers = buildStreamHeaders()
 
         suspend fun resolveAttempt(): String {
             val rawCmd = item.cmd.trim()
 
+            // 1. Direct create_link using the movie's own cmd (works on classic Stalker & base64 Ministra cmds)
             if (rawCmd.isNotEmpty()) {
                 val u = tryCreateLink("vod", rawCmd, "")
                 if (u.isNotEmpty()) return u
+                val direct = extractHttpUrl(rawCmd)
+                if (direct.isNotEmpty()) return direct
+                val b64 = tryDecodeBase64CmdUrl(rawCmd)
+                if (b64.isNotEmpty()) return b64
             }
 
-            val fileRows = runCatching {
-                extractArray(callJs("vod", "get_ordered_list", "movie_id" to item.id, "season_id" to "0", "episode_id" to "0", "p" to "1"))
-            }.getOrDefault(emptyList())
-
-            for (row in fileRows) {
-                val fCmd = row.optString("cmd", "").trim()
-                val fId = row.optString("id", "").trim()
-                if (fCmd.isNotEmpty()) {
-                    val u = tryCreateLink("vod", fCmd, "")
-                    if (u.isNotEmpty()) return u
-                    val direct = extractHttpUrl(fCmd)
-                    if (direct.isNotEmpty()) return direct
-                }
-                if (fId.isNotEmpty()) {
-                    val u = tryCreateLink("vod", "/media/file_$fId.mpg", "")
-                    if (u.isNotEmpty()) return u
-                }
-            }
-
+            // 2. Classic Stalker /media/file_<movie_id>.mpg BEFORE calling get_ordered_list(movie_id)
             if (item.id.isNotBlank()) {
                 val u = tryCreateLink("vod", "/media/file_${item.id}.mpg", "")
                 if (u.isNotEmpty()) return u
             }
 
-            return extractHttpUrl(rawCmd)
+            // 3. Ministra v5+ movie_id -> file list lookup, STRICTLY rejecting catalog dumps (prevents playing Movie #1!)
+            val fileRows = runCatching {
+                extractArray(callJs("vod", "get_ordered_list", "movie_id" to item.id, "season_id" to "0", "episode_id" to "0", "p" to "1"))
+            }.getOrDefault(emptyList())
+
+            if (fileRows.isNotEmpty() && !isLikelyCatalogDump(fileRows, item.id)) {
+                val matchingFiles = fileRows.filter { r ->
+                    val vId = r.optString("video_id", r.optString("movie_id", "")).trim()
+                    val rId = r.optString("id", "").trim()
+                    vId == item.id || rId == item.id || rId.startsWith("${item.id}:") ||
+                        r.optString("is_file", "0") == "1" || (!r.has("category_id") && !r.has("screenshot_uri"))
+                }
+                for (row in matchingFiles) {
+                    val fCmd = row.optString("cmd", "").trim()
+                    val fId = row.optString("id", "").trim()
+                    if (fCmd.isNotEmpty()) {
+                        val u = tryCreateLink("vod", fCmd, "")
+                        if (u.isNotEmpty()) return u
+                        val direct = extractHttpUrl(fCmd)
+                        if (direct.isNotEmpty()) return direct
+                    }
+                    if (fId.isNotEmpty()) {
+                        val u = tryCreateLink("vod", "/media/file_$fId.mpg", "")
+                        if (u.isNotEmpty()) return u
+                    }
+                }
+            }
+
+            return ""
         }
 
         var url = resolveAttempt()

@@ -27,6 +27,7 @@ data class RuntimeServerState(
     val profile: ServerProfile,
     val connected: Boolean = false,
     val busy: Boolean = false,
+    val connectProgress: Float = 0f,
     val statusText: String = "",
     val expiryText: String = "",
     val liveCategories: List<CategoryInfo> = emptyList(),
