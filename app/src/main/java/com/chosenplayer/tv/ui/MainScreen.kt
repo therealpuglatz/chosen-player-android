@@ -412,7 +412,7 @@ private fun NavigationSidebar(
         )
         if (state.liveSearchQuery.isNotEmpty()) {
             TvActionButton(
-                text = "${Loc.t("Clear", lang)} "${state.liveSearchQuery.take(12)}"",
+                text = "${Loc.t("Clear", lang)} \"${state.liveSearchQuery.take(12)}\"",
                 icon = Icons.Default.Close,
                 accentColor = NavySurface,
                 modifier = Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 2.dp),
@@ -679,7 +679,7 @@ private fun LiveTvWorkspace(
                 }
                 if (state.liveSearchQuery.isNotEmpty()) {
                     Text(
-                        text = "🔍 "${state.liveSearchQuery.trim()}" (${channels.size})",
+                        text = "🔍 \"${state.liveSearchQuery.trim()}\" (${channels.size})",
                         color = RoyalGoldLight,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold,
