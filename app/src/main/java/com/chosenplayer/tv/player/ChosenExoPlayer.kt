@@ -303,10 +303,10 @@ class ChosenExoPlayer(private val context: Context) {
         } else {
             androidx.media3.common.TrackSelectionParameters.AudioOffloadPreferences.DEFAULT
         }
-        trackSelector.parameters = trackSelector.buildUponParameters()
-            .setTunnelingEnabled(settings.enableTunneling)
-            .setAudioOffloadPreferences(offloadPrefs)
-            .build()
+        val builder = trackSelector.buildUponParameters()
+builder.setTunnelingEnabled(settings.enableTunneling)
+builder.setAudioOffloadPreferences(offloadPrefs)
+trackSelector.parameters = builder.build()
     }
 
     private fun extractHttpResponseCode(error: PlaybackException): Int? {
