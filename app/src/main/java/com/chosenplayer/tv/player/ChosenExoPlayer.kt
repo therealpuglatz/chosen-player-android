@@ -25,6 +25,7 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.extractor.DefaultExtractorsFactory
@@ -167,12 +168,15 @@ class ChosenExoPlayer(private val context: Context) {
     private val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
         .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(2))
 
+    private val trackSelector = DefaultTrackSelector(context)
+
     private val audioAttrs = AudioAttributes.Builder()
         .setUsage(C.USAGE_MEDIA)
         .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
         .build()
 
     val exoPlayer: ExoPlayer = ExoPlayer.Builder(context, renderersFactory)
+        .setTrackSelector(trackSelector)
         .setMediaSourceFactory(mediaSourceFactory)
         .setAudioAttributes(audioAttrs, true)
         .setHandleAudioBecomingNoisy(true)
@@ -291,10 +295,7 @@ class ChosenExoPlayer(private val context: Context) {
             C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF
         }
 
-        // Tunneling & Audio Passthrough/Offload via TrackSelectionParameters
-        val paramsBuilder = exoPlayer.trackSelectionParameters.buildUpon()
-            .setTunnelingEnabled(settings.enableTunneling)
-
+        // Tunneling & Audio Passthrough/Offload via DefaultTrackSelector
         val offloadPrefs = if (settings.enableAudioPassthrough) {
             androidx.media3.common.TrackSelectionParameters.AudioOffloadPreferences.Builder()
                 .setAudioOffloadMode(androidx.media3.common.TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_ENABLED)
@@ -302,8 +303,10 @@ class ChosenExoPlayer(private val context: Context) {
         } else {
             androidx.media3.common.TrackSelectionParameters.AudioOffloadPreferences.DEFAULT
         }
-        paramsBuilder.setAudioOffloadPreferences(offloadPrefs)
-        exoPlayer.trackSelectionParameters = paramsBuilder.build()
+        trackSelector.parameters = trackSelector.buildUponParameters()
+            .setTunnelingEnabled(settings.enableTunneling)
+            .setAudioOffloadPreferences(offloadPrefs)
+            .build()
     }
 
     private fun extractHttpResponseCode(error: PlaybackException): Int? {
