@@ -56,11 +56,15 @@ fun ChannelActionsDialog(
     isFavorite: Boolean,
     isRecordingThisChannel: Boolean,
     isRecordingAny: Boolean,
+    customGroups: List<CustomGroup>,
     lang: String,
     onPlayFullscreen: () -> Unit,
     onOpenCatchup: () -> Unit,
     onToggleRecord: () -> Unit,
     onToggleFavorite: () -> Unit,
+    onOpenExternal: () -> Unit,
+    onHideChannel: () -> Unit,
+    onToggleCustomGroup: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
     // Fix #2: Completely swallow residual repeats AND the KeyUp release from the long-press OK
@@ -218,10 +222,43 @@ fun ChannelActionsDialog(
                 }
             }
 
+            TvFocusCard(
+                onClick = onOpenExternal,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(Icons.Default.OpenInNew, contentDescription = null, tint = TurqBright)
+                    Text(Loc.t("Open in External Player", lang), fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                }
+            }
+
+            if (customGroups.isNotEmpty()) {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    itemsIndexed(customGroups, key = { idx, g -> "${idx}_${g.id}" }) { _, grp ->
+                        val inGrp = channel.uniqueKey in grp.channelKeys
+                        TvActionButton(
+                            text = (if (inGrp) "✓ " else "+ ") + grp.name,
+                            accentColor = if (inGrp) TurqAccent else NavySurface,
+                            onClick = { onToggleCustomGroup(grp.id) }
+                        )
+                    }
+                }
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-                horizontalArrangement = Arrangement.End
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
+                TvActionButton(
+                    text = Loc.t("Hide Channel", lang),
+                    icon = Icons.Default.VisibilityOff,
+                    accentColor = DangerRed.copy(alpha = 0.75f),
+                    onClick = onHideChannel
+                )
                 TvActionButton(
                     text = Loc.t("Close", lang),
                     accentColor = NavySurface,
@@ -237,8 +274,13 @@ fun VodDetailsDialog(
     movie: VodItem,
     imdb: ImdbMeta?,
     loadingImdb: Boolean,
+    resumePositionMs: Long,
+    inWatchlist: Boolean,
     lang: String,
     onPlay: () -> Unit,
+    onPlayFromStart: () -> Unit,
+    onToggleWatchlist: () -> Unit,
+    onOpenExternal: () -> Unit,
     onSubtitles: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -348,21 +390,39 @@ fun VodDetailsDialog(
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     TvActionButton(
-                        text = Loc.t("Play Movie", lang),
+                        text = if (resumePositionMs > 15_000L) Loc.t("Resume", lang) else Loc.t("Play Movie", lang),
                         icon = Icons.Default.PlayArrow,
                         accentColor = RoyalGold,
                         contentColor = NavyDeep,
                         modifier = Modifier.focusRequester(playFocus),
                         onClick = onPlay
                     )
+                    if (resumePositionMs > 15_000L) {
+                        TvActionButton(
+                            text = Loc.t("Start Over", lang),
+                            accentColor = NavySurface,
+                            onClick = onPlayFromStart
+                        )
+                    }
+                    TvActionButton(
+                        text = if (inWatchlist) "✓ ${Loc.t("In Watchlist", lang)}" else "+ ${Loc.t("Watchlist", lang)}",
+                        accentColor = if (inWatchlist) TurqAccent else NavySurface,
+                        onClick = onToggleWatchlist
+                    )
                     TvActionButton(
                         text = Loc.t("Subtitles", lang),
                         icon = Icons.Default.Subtitles,
-                        accentColor = TurqAccent,
+                        accentColor = NavySurface,
                         onClick = onSubtitles
+                    )
+                    TvActionButton(
+                        text = Loc.t("External Player", lang),
+                        icon = Icons.Default.OpenInNew,
+                        accentColor = NavySurface,
+                        onClick = onOpenExternal
                     )
                     TvActionButton(
                         text = Loc.t("Back", lang),
@@ -387,9 +447,12 @@ fun SeriesDetailsDialog(
     seasons: List<SeasonItem>,
     selectedSeason: SeasonItem?,
     episodes: List<EpisodeItem>,
+    watchedEpisodes: Set<String>,
+    inWatchlist: Boolean,
     lang: String,
     onSelectSeason: (SeasonItem) -> Unit,
     onPlayEpisode: (EpisodeItem) -> Unit,
+    onToggleWatchlist: () -> Unit,
     onSearchEpisodeSubtitles: (EpisodeItem) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -449,12 +512,19 @@ fun SeriesDetailsDialog(
                             fontSize = 12.sp,
                             fontWeight = FontWeight.ExtraBold
                         )
-                        TvActionButton(
-                            text = Loc.t("Back", lang),
-                            icon = Icons.AutoMirrored.Filled.ArrowBack,
-                            accentColor = NavySurface,
-                            onClick = onDismiss
-                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TvActionButton(
+                                text = if (inWatchlist) "✓ ${Loc.t("In Watchlist", lang)}" else "+ ${Loc.t("Watchlist", lang)}",
+                                accentColor = if (inWatchlist) TurqAccent else NavySurface,
+                                onClick = onToggleWatchlist
+                            )
+                            TvActionButton(
+                                text = Loc.t("Back", lang),
+                                icon = Icons.AutoMirrored.Filled.ArrowBack,
+                                accentColor = NavySurface,
+                                onClick = onDismiss
+                            )
+                        }
                     }
                     Text(
                         text = title,
@@ -551,9 +621,11 @@ fun SeriesDetailsDialog(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                                     ) {
+                                        val epKey = "${ep.serverId}|ep|${ep.seriesId}|${ep.seasonNumber}|${ep.episodeNumber}"
+                                        val isWatched = epKey in watchedEpisodes
                                         Text(
-                                            text = "S${ep.seasonNumber} E${ep.episodeNumber}",
-                                            color = RoyalGold,
+                                            text = (if (isWatched) "✓ " else "") + "S${ep.seasonNumber} E${ep.episodeNumber}",
+                                            color = if (isWatched) TurqBright else RoyalGold,
                                             fontWeight = FontWeight.Black,
                                             fontSize = 13.sp
                                         )
@@ -716,7 +788,8 @@ fun ServerEditorDialog(
         username: String,
         passwordPlain: String,
         macPlain: String,
-        customEpgUrl: String
+        customEpgUrl: String,
+        customUserAgent: String
     ) -> Unit
 ) {
     var name by remember(existing) { mutableStateOf(existing?.name ?: "") }
@@ -730,6 +803,7 @@ fun ServerEditorDialog(
         mutableStateOf(if (existing != null) SecretStore.unprotect(existing.protectedMac) else "00:1A:79:")
     }
     var customEpg by remember(existing) { mutableStateOf(existing?.customEpgUrl ?: "") }
+    var customUa by remember(existing) { mutableStateOf(existing?.customUserAgent ?: "") }
 
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedBorderColor = RoyalGold,
@@ -852,6 +926,16 @@ fun ServerEditorDialog(
                     colors = fieldColors,
                     modifier = Modifier.fillMaxWidth()
                 )
+                OutlinedTextField(
+                    value = customUa,
+                    onValueChange = { customUa = it },
+                    label = { Text(Loc.t("Custom User-Agent", lang)) },
+                    placeholder = { Text("VLC/3.0.20 (optional)", color = TextMuted) },
+                    singleLine = true,
+                    keyboardOptions = noAutoCorrect,
+                    colors = fieldColors,
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
 
             Row(
@@ -869,7 +953,7 @@ fun ServerEditorDialog(
                     contentColor = NavyDeep,
                     enabled = url.trim().length >= 4,
                     onClick = {
-                        onSave(existing?.id, name, type, url, username, password, mac, customEpg)
+                        onSave(existing?.id, name, type, url, username, password, mac, customEpg, customUa)
                     }
                 )
             }
@@ -1294,6 +1378,215 @@ fun ThemesDialog(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+fun ManageGroupsDialog(
+    serverId: String,
+    categories: List<CategoryInfo>,
+    hiddenCategories: Set<String>,
+    customGroups: List<CustomGroup>,
+    lang: String,
+    onToggleHideCategory: (String) -> Unit,
+    onUnhideAll: () -> Unit,
+    onCreateCustomGroup: (String) -> Unit,
+    onDeleteCustomGroup: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var newGroupName by remember { mutableStateOf("") }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Column(
+            modifier = Modifier
+                .widthIn(min = 500.dp, max = 760.dp)
+                .heightIn(min = 380.dp, max = 580.dp)
+                .background(NavyPanel, RoundedCornerShape(18.dp))
+                .border(2.dp, RoyalGold.copy(alpha = 0.8f), RoundedCornerShape(18.dp))
+                .padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = Loc.t("Manage Groups", lang),
+                    color = RoyalGoldLight,
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.ExtraBold
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TvActionButton(
+                        text = Loc.t("Show All Hidden", lang),
+                        accentColor = TurqAccent,
+                        onClick = onUnhideAll
+                    )
+                    TvActionButton(
+                        text = Loc.t("Close", lang),
+                        accentColor = NavySurface,
+                        onClick = onDismiss
+                    )
+                }
+            }
+
+            // Create Custom Group row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = newGroupName,
+                    onValueChange = { newGroupName = it },
+                    placeholder = { Text(Loc.t("Group Name", lang), color = TextMuted, fontSize = 13.sp) },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = RoyalGold,
+                        unfocusedBorderColor = NavyBorder,
+                        focusedTextColor = Color.White,
+                        unfocusedTextColor = TextPrimary
+                    ),
+                    modifier = Modifier.weight(1f).height(50.dp)
+                )
+                TvActionButton(
+                    text = Loc.t("Create", lang),
+                    icon = Icons.Default.Add,
+                    accentColor = RoyalGold,
+                    contentColor = NavyDeep,
+                    enabled = newGroupName.trim().isNotEmpty(),
+                    onClick = {
+                        onCreateCustomGroup(newGroupName)
+                        newGroupName = ""
+                    }
+                )
+            }
+
+            if (customGroups.isNotEmpty()) {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    itemsIndexed(customGroups, key = { idx, g -> "cg_${idx}_${g.id}" }) { _, grp ->
+                        TvActionButton(
+                            text = "${grp.name} (${grp.channelKeys.size}) ✕",
+                            accentColor = SelectedBg,
+                            onClick = { onDeleteCustomGroup(grp.id) }
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider(color = NavyBorder)
+            Text(
+                text = Loc.t("Hidden Groups", lang),
+                color = TurqBright,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold
+            )
+
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                itemsIndexed(categories, key = { idx, c -> "hc_${idx}_${c.id}" }) { _, cat ->
+                    val isHidden = "$serverId|${cat.id}" in hiddenCategories
+                    TvFocusCard(
+                        onClick = { onToggleHideCategory(cat.id) },
+                        selected = isHidden,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = cat.name,
+                                color = if (isHidden) TextMuted else Color.White,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = if (isHidden) "🙈 Hidden" else "👁 Visible",
+                                color = if (isHidden) Color(0xFFFCA5A5) else TurqBright,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun PinPromptDialog(
+    mode: String,
+    errorText: String,
+    lang: String,
+    onSubmit: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var pin by remember { mutableStateOf("") }
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Column(
+            modifier = Modifier
+                .widthIn(min = 340.dp, max = 460.dp)
+                .background(NavyPanel, RoundedCornerShape(18.dp))
+                .border(2.dp, RoyalGold.copy(alpha = 0.85f), RoundedCornerShape(18.dp))
+                .padding(22.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Icon(Icons.Default.Lock, contentDescription = null, tint = RoyalGold, modifier = Modifier.size(34.dp))
+            Text(
+                text = if (mode == "set_pin") Loc.t("Set PIN", lang) else Loc.t("Enter PIN", lang),
+                color = Color.White,
+                fontSize = 19.sp,
+                fontWeight = FontWeight.ExtraBold
+            )
+            OutlinedTextField(
+                value = pin,
+                onValueChange = { if (it.length <= 8 && it.all { ch -> ch.isDigit() }) pin = it },
+                placeholder = { Text("0000", color = TextMuted) },
+                singleLine = true,
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = RoyalGold,
+                    unfocusedBorderColor = NavyBorder,
+                    focusedTextColor = Color.White,
+                    unfocusedTextColor = TextPrimary
+                ),
+                modifier = Modifier.fillMaxWidth()
+            )
+            if (errorText.isNotBlank()) {
+                Text(errorText, color = Color(0xFFFCA5A5), fontSize = 13.sp, fontWeight = FontWeight.Bold)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                TvActionButton(
+                    text = Loc.t("Cancel", lang),
+                    accentColor = NavySurface,
+                    onClick = onDismiss
+                )
+                TvActionButton(
+                    text = if (mode == "set_pin") Loc.t("Save", lang) else Loc.t("Unlock", lang),
+                    accentColor = RoyalGold,
+                    contentColor = NavyDeep,
+                    enabled = pin.length >= 4,
+                    onClick = { onSubmit(pin) }
+                )
             }
         }
     }

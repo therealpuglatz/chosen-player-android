@@ -33,6 +33,7 @@ enum class MainSection {
     SERIES,
     RADIO,
     FAVORITES,
+    HISTORY,
     RECORDINGS,
     SERVERS,
     SETTINGS
@@ -52,7 +53,25 @@ data class AppUiState(
     val showSplash: Boolean = true,
     val showExitDialog: Boolean = false,
     val showThemesDialog: Boolean = false,
+    val showManageGroupsDialog: Boolean = false,
+    val showPinDialog: Boolean = false,
+    val pinDialogMode: String = "", // "set_pin", "unlock_vod", "unlock_series", "unlock_settings"
+    val pinError: String = "",
+    val parentalUnlocked: Boolean = false,
     val themeId: String = "coronation",
+    val appSettings: AppSettings = AppSettings(),
+    // v2.0 Custom Groups, Hidden, History, Watch Progress, Watchlist, Sleep Timer, Backup
+    val customGroups: List<CustomGroup> = emptyList(),
+    val hiddenCategories: Set<String> = emptySet(),
+    val hiddenChannels: Set<String> = emptySet(),
+    val recentChannelKeys: List<String> = emptyList(),
+    val previousChannelKey: String? = null,
+    val watchProgress: Map<String, WatchProgressEntry> = emptyMap(),
+    val watchedEpisodes: Set<String> = emptySet(),
+    val watchlist: List<WatchlistEntry> = emptyList(),
+    val sleepTimerEndMs: Long = 0L,
+    val sleepTimerRemainingMin: Int = 0,
+    val backupMessage: String = "",
     val section: MainSection = MainSection.LIVE_TV,
     val language: String = "en",
     val statusBanner: String = "",
@@ -169,10 +188,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             .takeIf { it.isNotBlank() && savedServers.any { s -> s.id == it } }
 
         applyAppThemePreset(settings.themeId)
+        player.applySettings(settings)
+        val loadedGroups = storage.loadCustomGroups()
+        val loadedHiddenCats = storage.loadHiddenCategories()
+        val loadedHiddenChs = storage.loadHiddenChannels()
+        val loadedProgress = storage.loadWatchProgress()
+        val loadedWatched = storage.loadWatchedEpisodes()
+        val loadedWatchlist = storage.loadWatchlist()
+
         _ui.value = _ui.value.copy(
+            appSettings = settings,
             themeId = settings.themeId,
             language = settings.language,
             favorites = favs,
+            customGroups = loadedGroups,
+            hiddenCategories = loadedHiddenCats,
+            hiddenChannels = loadedHiddenChs,
+            recentChannelKeys = settings.recentChannelKeys,
+            watchProgress = loadedProgress,
+            watchedEpisodes = loadedWatched,
+            watchlist = loadedWatchlist,
             servers = savedServers.map { RuntimeServerState(profile = it, statusText = "Offline") },
             activeServerId = startupServerId ?: savedServers.firstOrNull()?.id,
             section = if (startupServerId == null) MainSection.SERVERS else MainSection.LIVE_TV,
@@ -184,9 +219,32 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         viewModelScope.launch {
+            var tick = 0
             while (true) {
                 delay(1000)
                 player.pollProgress()
+                tick++
+                if (tick % 8 == 0) {
+                    saveActiveVodProgressIfNeeded()
+                }
+                val endMs = _ui.value.sleepTimerEndMs
+                if (endMs > 0L) {
+                    val remMs = endMs - System.currentTimeMillis()
+                    if (remMs <= 0L) {
+                        player.stop()
+                        _ui.value = _ui.value.copy(
+                            sleepTimerEndMs = 0L,
+                            sleepTimerRemainingMin = 0,
+                            isFullscreen = false,
+                            statusBanner = "Sleep timer finished"
+                        )
+                    } else {
+                        val remMin = ((remMs + 59_999L) / 60_000L).toInt().coerceAtLeast(1)
+                        if (remMin != _ui.value.sleepTimerRemainingMin) {
+                            _ui.value = _ui.value.copy(sleepTimerRemainingMin = remMin)
+                        }
+                    }
+                }
             }
         }
 
@@ -235,6 +293,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun setSection(sec: MainSection) {
+        val st = _ui.value
+        val pin = st.appSettings.parentalPin
+        if (pin.isNotEmpty() && !st.parentalUnlocked) {
+            if ((sec == MainSection.VOD || sec == MainSection.SERIES) && st.appSettings.parentalLockVod) {
+                _ui.value = st.copy(
+                    showPinDialog = true,
+                    pinDialogMode = if (sec == MainSection.VOD) "unlock_vod" else "unlock_series",
+                    pinError = ""
+                )
+                return
+            }
+            if (sec == MainSection.SETTINGS && st.appSettings.parentalLockSettings) {
+                _ui.value = st.copy(showPinDialog = true, pinDialogMode = "unlock_settings", pinError = "")
+                return
+            }
+        }
+        applySectionSwitch(sec)
+    }
+
+    private fun applySectionSwitch(sec: MainSection) {
         if (sec != MainSection.LIVE_TV && !_ui.value.isFullscreen && _ui.value.previewingChannelKey != null) {
             playbackJob?.cancel()
             player.stop()
@@ -264,6 +342,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setFullscreen(fs: Boolean) {
         val exiting = !fs && _ui.value.isFullscreen
+        if (exiting) {
+            saveActiveVodProgressIfNeeded()
+        }
         if (exiting && (_ui.value.section != MainSection.LIVE_TV || !player.state.value.isLive)) {
             playbackJob?.cancel()
             player.stop()
@@ -296,7 +377,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         username: String,
         passwordPlain: String,
         macPlain: String,
-        customEpgUrl: String
+        customEpgUrl: String,
+        customUserAgent: String = ""
     ) {
         try {
             var cleanUrl = url.trim().replace("\n", "").replace("\r", "")
@@ -315,7 +397,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 protectedMac = if (macPlain.isNotBlank()) SecretStore.protect(macPlain.trim()) else (prev?.protectedMac ?: ""),
                 protectedPassword = if (passwordPlain.isNotBlank()) SecretStore.protect(passwordPlain.trim()) else (prev?.protectedPassword ?: ""),
                 customEpgUrl = customEpgUrl.trim(),
-                epgOffsetMinutes = prev?.epgOffsetMinutes ?: 0
+                epgOffsetMinutes = prev?.epgOffsetMinutes ?: 0,
+                customUserAgent = customUserAgent.trim()
             )
             val idx = current.indexOfFirst { it.id == profile.id }
             if (idx >= 0) current[idx] = profile else current.add(profile)
@@ -691,10 +774,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val q = state.liveSearchQuery.trim()
         val tokens = if (q.isNotEmpty()) q.lowercase(Locale.ROOT).split(Regex("\\s+")).filter { it.isNotEmpty() } else emptyList()
 
-        val baseList = if (tokens.isNotEmpty() || state.selectedCategoryId == "*") {
-            activeSrv.liveChannels
-        } else {
-            activeSrv.liveChannels.filter { it.categoryId == state.selectedCategoryId }
+        val hiddenChs = state.hiddenChannels
+        val hiddenCats = state.hiddenCategories
+        val baseList = when {
+            state.selectedCategoryId.startsWith("custom:") -> {
+                val gId = state.selectedCategoryId.removePrefix("custom:")
+                val grp = state.customGroups.firstOrNull { it.id == gId }
+                val keySet = grp?.channelKeys?.toSet() ?: emptySet()
+                state.servers.filter { it.connected }.flatMap { it.liveChannels }.filter { it.uniqueKey in keySet }
+            }
+            tokens.isNotEmpty() -> {
+                activeSrv.liveChannels.filter { it.uniqueKey !in hiddenChs }
+            }
+            state.selectedCategoryId == "*" -> {
+                activeSrv.liveChannels.filter { ch ->
+                    ch.uniqueKey !in hiddenChs && "${ch.serverId}|${ch.categoryId}" !in hiddenCats
+                }
+            }
+            else -> {
+                activeSrv.liveChannels.filter { ch ->
+                    ch.categoryId == state.selectedCategoryId && ch.uniqueKey !in hiddenChs
+                }
+            }
         }
 
         val filtered = if (tokens.isEmpty()) {
@@ -779,9 +880,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun playChannel(channel: ChannelItem, goFullscreen: Boolean = true) {
         val prov = providers[channel.serverId] ?: return
+        val prevKey = _ui.value.previewingChannelKey?.takeIf { it != channel.uniqueKey }
+            ?: _ui.value.previousChannelKey
+        val nextRecent = (listOf(channel.uniqueKey) + _ui.value.recentChannelKeys.filterNot { it == channel.uniqueKey }).take(25)
+
         _ui.value = _ui.value.copy(
             selectedChannel = channel,
             previewingChannelKey = channel.uniqueKey,
+            previousChannelKey = prevKey,
+            recentChannelKeys = nextRecent,
             playingRadioStation = null,
             playingMediaKind = "live",
             playingVod = null,
@@ -796,13 +903,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val catMap = curSettings.lastCategoryByServer.toMutableMap().apply {
             if (channel.categoryId.isNotBlank()) put(channel.serverId, channel.categoryId)
         }
-        storage.saveSettings(
-            curSettings.copy(
-                lastServerId = channel.serverId,
-                lastChannelByServer = chMap,
-                lastCategoryByServer = catMap
-            )
+        val updatedSettings = curSettings.copy(
+            lastServerId = channel.serverId,
+            lastChannelByServer = chMap,
+            lastCategoryByServer = catMap,
+            recentChannelKeys = nextRecent
         )
+        storage.saveSettings(updatedSettings)
+        _ui.value = _ui.value.copy(appSettings = updatedSettings)
 
         val srv = _ui.value.servers.firstOrNull { it.profile.id == channel.serverId }
         val res = epgEngine.resolve(srv?.profile?.epgOffsetMinutes ?: 0, channel)
@@ -821,7 +929,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     headers = headers,
                     title = channel.name,
                     subtitle = subtitleText,
-                    isLive = true
+                    isLive = true,
+                    customUserAgent = srv?.profile?.customUserAgent ?: ""
                 )
             } catch (e: CancellationException) {
                 throw e
@@ -1216,8 +1325,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _ui.value = _ui.value.copy(vodDetailsItem = null)
     }
 
-    fun playVod(item: VodItem) {
+    fun playVod(item: VodItem, startPositionMs: Long = 0L) {
         val prov = providers[item.serverId] ?: return
+        val srv = _ui.value.servers.firstOrNull { it.profile.id == item.serverId }
         val wasPlaying = player.state.value.isPlaying || _ui.value.previewingChannelKey != null
         playbackJob?.cancel()
         player.prepareLoading(item.name, item.categoryName, isLive = false)
@@ -1236,7 +1346,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 if (wasPlaying && prov.type == SourceType.STALKER) delay(300)
                 val (url, headers) = prov.resolveVodUrl(item)
-                player.playStream(url, headers, item.name, item.categoryName, isLive = false)
+                player.playStream(
+                    url = url,
+                    headers = headers,
+                    title = item.name,
+                    subtitle = item.categoryName,
+                    isLive = false,
+                    startPositionMs = startPositionMs,
+                    customUserAgent = srv?.profile?.customUserAgent ?: ""
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
@@ -1385,10 +1503,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun playEpisode(series: SeriesItem, ep: EpisodeItem) {
+    fun playEpisode(series: SeriesItem, ep: EpisodeItem, startPositionMs: Long = 0L) {
         val prov = providers[ep.serverId] ?: return
+        val srv = _ui.value.servers.firstOrNull { it.profile.id == ep.serverId }
         val wasPlaying = player.state.value.isPlaying || _ui.value.previewingChannelKey != null
         val epTitle = "${series.name} · S%02dE%02d".format(ep.seasonNumber, ep.episodeNumber)
+        val epKey = "${ep.serverId}|ep|${ep.seriesId}|${ep.seasonNumber}|${ep.episodeNumber}"
+        val resumeMs = if (startPositionMs > 0L) startPositionMs else (_ui.value.watchProgress[epKey]?.positionMs ?: 0L)
         playbackJob?.cancel()
         player.prepareLoading(epTitle, ep.title, isLive = false)
         _ui.value = _ui.value.copy(
@@ -1410,7 +1531,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     headers = headers,
                     title = epTitle,
                     subtitle = ep.title,
-                    isLive = false
+                    isLive = false,
+                    startPositionMs = resumeMs,
+                    customUserAgent = srv?.profile?.customUserAgent ?: ""
                 )
             } catch (e: CancellationException) {
                 throw e
@@ -1552,6 +1675,402 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 ApkUpdateService.launchApkInstall(getApplication(), apkFile)
             } catch (e: Throwable) {
                 _ui.value = _ui.value.copy(updateDownloadPct = null, updateMessage = "Update failed: ${e.message}")
+            }
+        }
+    }
+
+
+    // ==================== v2.0 PREVIOUS CHANNEL & HISTORY ====================
+
+    fun switchToPreviousChannel(): Boolean {
+        val prevKey = _ui.value.previousChannelKey ?: return false
+        val ch = _ui.value.servers.filter { it.connected }
+            .flatMap { it.liveChannels }
+            .firstOrNull { it.uniqueKey == prevKey } ?: return false
+        playChannel(ch, goFullscreen = _ui.value.isFullscreen)
+        return true
+    }
+
+    fun getRecentChannels(): List<ChannelItem> {
+        val keys = _ui.value.recentChannelKeys
+        if (keys.isEmpty()) return emptyList()
+        val byKey = _ui.value.servers.filter { it.connected }
+            .flatMap { it.liveChannels }
+            .associateBy { it.uniqueKey }
+        return keys.mapNotNull { byKey[it] }
+    }
+
+    // ==================== v2.0 HIDE CATEGORIES / CHANNELS & CUSTOM GROUPS ====================
+
+    fun openManageGroupsDialog() {
+        _ui.value = _ui.value.copy(showManageGroupsDialog = true)
+    }
+
+    fun closeManageGroupsDialog() {
+        _ui.value = _ui.value.copy(showManageGroupsDialog = false)
+    }
+
+    fun toggleHideCategory(serverId: String, categoryId: String) {
+        val key = "$serverId|$categoryId"
+        val next = _ui.value.hiddenCategories.toMutableSet()
+        if (!next.add(key)) next.remove(key)
+        storage.saveHiddenCategories(next)
+        val nextCat = if (_ui.value.selectedCategoryId == categoryId && key in next) "*" else _ui.value.selectedCategoryId
+        _ui.value = _ui.value.copy(hiddenCategories = next, selectedCategoryId = nextCat)
+    }
+
+    fun toggleHideChannel(channel: ChannelItem) {
+        val next = _ui.value.hiddenChannels.toMutableSet()
+        if (!next.add(channel.uniqueKey)) next.remove(channel.uniqueKey)
+        storage.saveHiddenChannels(next)
+        _ui.value = _ui.value.copy(hiddenChannels = next, contextMenuChannel = null)
+    }
+
+    fun unhideAllCategoriesAndChannels() {
+        storage.saveHiddenCategories(emptySet())
+        storage.saveHiddenChannels(emptySet())
+        _ui.value = _ui.value.copy(hiddenCategories = emptySet(), hiddenChannels = emptySet())
+    }
+
+    fun createCustomGroup(name: String) {
+        val clean = name.trim()
+        if (clean.isEmpty()) return
+        val next = _ui.value.customGroups + CustomGroup(name = clean)
+        storage.saveCustomGroups(next)
+        _ui.value = _ui.value.copy(customGroups = next)
+    }
+
+    fun deleteCustomGroup(groupId: String) {
+        val next = _ui.value.customGroups.filterNot { it.id == groupId }
+        storage.saveCustomGroups(next)
+        val nextCat = if (_ui.value.selectedCategoryId == "custom:$groupId") "*" else _ui.value.selectedCategoryId
+        _ui.value = _ui.value.copy(customGroups = next, selectedCategoryId = nextCat)
+    }
+
+    fun toggleChannelInCustomGroup(groupId: String, channel: ChannelItem) {
+        val next = _ui.value.customGroups.map { grp ->
+            if (grp.id != groupId) grp
+            else {
+                val keys = grp.channelKeys.toMutableList()
+                if (channel.uniqueKey in keys) keys.remove(channel.uniqueKey) else keys.add(channel.uniqueKey)
+                grp.copy(channelKeys = keys)
+            }
+        }
+        storage.saveCustomGroups(next)
+        _ui.value = _ui.value.copy(customGroups = next)
+    }
+
+    // ==================== v2.0 CONTINUE WATCHING, WATCHED EPISODES & WATCHLIST ====================
+
+    fun saveActiveVodProgressIfNeeded() {
+        val st = _ui.value
+        val pState = player.state.value
+        if (pState.isLive) return
+        val prog = player.progress.value
+        if (prog.durationMs < 60_000L || prog.positionMs < 15_000L) return
+
+        val frac = prog.positionMs.toFloat() / prog.durationMs.toFloat()
+        val nextMap = _ui.value.watchProgress.toMutableMap()
+        val nextWatched = _ui.value.watchedEpisodes.toMutableSet()
+
+        if (st.playingMediaKind == "vod" && st.playingVod != null) {
+            val mov = st.playingVod
+            if (frac >= 0.92f) {
+                nextMap.remove(mov.uniqueKey)
+            } else {
+                nextMap[mov.uniqueKey] = WatchProgressEntry(
+                    mediaKey = mov.uniqueKey,
+                    serverId = mov.serverId,
+                    mediaType = "vod",
+                    itemId = mov.id,
+                    title = mov.name,
+                    subtitle = mov.categoryName,
+                    posterUrl = mov.posterUrl,
+                    positionMs = prog.positionMs,
+                    durationMs = prog.durationMs,
+                    updatedAtMs = System.currentTimeMillis()
+                )
+            }
+        } else if (st.playingMediaKind == "series" && st.playingSeries != null && st.playingEpisode != null) {
+            val ser = st.playingSeries
+            val ep = st.playingEpisode
+            val epKey = "${ep.serverId}|ep|${ep.seriesId}|${ep.seasonNumber}|${ep.episodeNumber}"
+            if (frac >= 0.90f) {
+                nextMap.remove(epKey)
+                nextWatched.add(epKey)
+            } else {
+                nextMap[epKey] = WatchProgressEntry(
+                    mediaKey = epKey,
+                    serverId = ser.serverId,
+                    mediaType = "episode",
+                    itemId = ep.id,
+                    seriesId = ser.id,
+                    title = ser.name,
+                    subtitle = "S%02dE%02d · %s".format(ep.seasonNumber, ep.episodeNumber, ep.title),
+                    posterUrl = ser.posterUrl,
+                    positionMs = prog.positionMs,
+                    durationMs = prog.durationMs,
+                    seasonNumber = ep.seasonNumber,
+                    episodeNumber = ep.episodeNumber,
+                    updatedAtMs = System.currentTimeMillis()
+                )
+            }
+        } else {
+            return
+        }
+
+        storage.saveWatchProgress(nextMap)
+        storage.saveWatchedEpisodes(nextWatched)
+        _ui.value = _ui.value.copy(watchProgress = nextMap, watchedEpisodes = nextWatched)
+    }
+
+    fun getContinueWatchingForType(mediaType: String): List<WatchProgressEntry> {
+        return _ui.value.watchProgress.values
+            .filter { it.mediaType == mediaType }
+            .sortedByDescending { it.updatedAtMs }
+            .take(12)
+    }
+
+    fun toggleWatchlistVod(movie: VodItem) {
+        val next = _ui.value.watchlist.toMutableList()
+        val idx = next.indexOfFirst { it.mediaKey == movie.uniqueKey }
+        if (idx >= 0) next.removeAt(idx)
+        else next.add(0, WatchlistEntry(movie.uniqueKey, movie.serverId, "vod", movie.id, movie.name, movie.posterUrl, movie.year, movie.rating))
+        storage.saveWatchlist(next)
+        _ui.value = _ui.value.copy(watchlist = next)
+    }
+
+    fun toggleWatchlistSeries(series: SeriesItem) {
+        val next = _ui.value.watchlist.toMutableList()
+        val idx = next.indexOfFirst { it.mediaKey == series.uniqueKey }
+        if (idx >= 0) next.removeAt(idx)
+        else next.add(0, WatchlistEntry(series.uniqueKey, series.serverId, "series", series.id, series.name, series.posterUrl, series.year, series.rating))
+        storage.saveWatchlist(next)
+        _ui.value = _ui.value.copy(watchlist = next)
+    }
+
+    fun resumeVodFromEntry(entry: WatchProgressEntry) {
+        val cached = loadedVodCache[entry.serverId]?.get(entry.mediaKey)
+            ?: _ui.value.vodItems.firstOrNull { it.uniqueKey == entry.mediaKey }
+        if (cached != null) {
+            playVod(cached, startPositionMs = entry.positionMs)
+        } else {
+            val stub = VodItem(
+                serverId = entry.serverId,
+                id = entry.itemId,
+                name = entry.title,
+                categoryName = entry.subtitle,
+                posterUrl = entry.posterUrl
+            )
+            playVod(stub, startPositionMs = entry.positionMs)
+        }
+    }
+
+    fun openWatchlistVod(entry: WatchlistEntry) {
+        val cached = loadedVodCache[entry.serverId]?.get(entry.mediaKey)
+            ?: _ui.value.vodItems.firstOrNull { it.uniqueKey == entry.mediaKey }
+            ?: VodItem(
+                serverId = entry.serverId,
+                id = entry.itemId,
+                name = entry.title,
+                posterUrl = entry.posterUrl,
+                year = entry.year,
+                rating = entry.rating
+            )
+        openVodDetails(cached)
+    }
+
+    fun openWatchlistSeries(entry: WatchlistEntry) {
+        val cached = loadedSeriesCache[entry.serverId]?.get(entry.mediaKey)
+            ?: _ui.value.seriesItems.firstOrNull { it.uniqueKey == entry.mediaKey }
+            ?: SeriesItem(
+                serverId = entry.serverId,
+                id = entry.itemId,
+                name = entry.title,
+                posterUrl = entry.posterUrl,
+                year = entry.year,
+                rating = entry.rating
+            )
+        openSeriesDetails(cached)
+    }
+
+    // ==================== v2.0 SLEEP TIMER & EXTERNAL PLAYER ====================
+
+    fun setSleepTimerMinutes(minutes: Int) {
+        if (minutes <= 0) {
+            _ui.value = _ui.value.copy(sleepTimerEndMs = 0L, sleepTimerRemainingMin = 0, statusBanner = "Sleep timer off")
+        } else {
+            val end = System.currentTimeMillis() + minutes * 60_000L
+            _ui.value = _ui.value.copy(sleepTimerEndMs = end, sleepTimerRemainingMin = minutes, statusBanner = "Sleep timer: ${minutes}m")
+        }
+    }
+
+    fun openCurrentInExternalPlayer() {
+        val url = player.currentUrl
+        if (url.isBlank()) {
+            _ui.value = _ui.value.copy(statusBanner = "No active stream to open externally")
+            return
+        }
+        val title = player.state.value.title.ifBlank { "Chosen Player" }
+        player.stop()
+        _ui.value = _ui.value.copy(isFullscreen = false)
+        val ok = ChosenExoPlayer.openInExternalPlayer(getApplication(), url, title)
+        if (!ok) _ui.value = _ui.value.copy(statusBanner = "No external player app installed (install VLC or MX Player)")
+    }
+
+    fun openChannelInExternalPlayer(channel: ChannelItem) {
+        val prov = providers[channel.serverId] ?: return
+        _ui.value = _ui.value.copy(contextMenuChannel = null, statusBanner = "Opening ${channel.name} in external player...")
+        viewModelScope.launch {
+            try {
+                val (url, _) = prov.resolveLiveUrl(channel)
+                player.stop()
+                val ok = ChosenExoPlayer.openInExternalPlayer(getApplication(), url, channel.name)
+                if (!ok) _ui.value = _ui.value.copy(statusBanner = "No external player app installed")
+            } catch (e: Throwable) {
+                _ui.value = _ui.value.copy(statusBanner = "External player error: ${e.message}")
+            }
+        }
+    }
+
+    fun openVodInExternalPlayer(item: VodItem) {
+        val prov = providers[item.serverId] ?: return
+        _ui.value = _ui.value.copy(vodDetailsItem = null, statusBanner = "Opening ${item.name} in external player...")
+        viewModelScope.launch {
+            try {
+                val (url, _) = prov.resolveVodUrl(item)
+                player.stop()
+                val ok = ChosenExoPlayer.openInExternalPlayer(getApplication(), url, item.name)
+                if (!ok) _ui.value = _ui.value.copy(statusBanner = "No external player app installed")
+            } catch (e: Throwable) {
+                _ui.value = _ui.value.copy(statusBanner = "External player error: ${e.message}")
+            }
+        }
+    }
+
+    // ==================== v2.0 PLAYER SETTINGS, PARENTAL PIN & BACKUP/RESTORE ====================
+
+    fun updatePlayerSettings(transform: (AppSettings) -> AppSettings) {
+        val updated = transform(_ui.value.appSettings)
+        storage.saveSettings(updated)
+        player.applySettings(updated)
+        _ui.value = _ui.value.copy(appSettings = updated)
+    }
+
+    fun openSetPinDialog() {
+        _ui.value = _ui.value.copy(showPinDialog = true, pinDialogMode = "set_pin", pinError = "")
+    }
+
+    fun closePinDialog() {
+        _ui.value = _ui.value.copy(showPinDialog = false, pinError = "")
+    }
+
+    fun clearParentalPin() {
+        updatePlayerSettings { it.copy(parentalPin = "", parentalLockVod = false, parentalLockSettings = false) }
+        _ui.value = _ui.value.copy(parentalUnlocked = true, showPinDialog = false, pinError = "")
+    }
+
+    fun submitPin(pin: String) {
+        val clean = pin.trim()
+        val mode = _ui.value.pinDialogMode
+        if (mode == "set_pin") {
+            if (clean.length < 4) {
+                _ui.value = _ui.value.copy(pinError = "PIN must be at least 4 digits")
+                return
+            }
+            updatePlayerSettings { it.copy(parentalPin = clean) }
+            _ui.value = _ui.value.copy(showPinDialog = false, pinError = "", parentalUnlocked = true, statusBanner = "Parental PIN saved")
+            return
+        }
+
+        if (clean == _ui.value.appSettings.parentalPin) {
+            _ui.value = _ui.value.copy(showPinDialog = false, pinError = "", parentalUnlocked = true)
+            when (mode) {
+                "unlock_vod" -> applySectionSwitch(MainSection.VOD)
+                "unlock_series" -> applySectionSwitch(MainSection.SERIES)
+                "unlock_settings" -> applySectionSwitch(MainSection.SETTINGS)
+            }
+        } else {
+            _ui.value = _ui.value.copy(pinError = "Wrong PIN")
+        }
+    }
+
+    fun createBackup() {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val st = _ui.value
+                val bundle = BackupBundle(
+                    version = 2,
+                    exportedAtMs = System.currentTimeMillis(),
+                    settings = st.appSettings,
+                    servers = st.servers.map { it.profile },
+                    favorites = st.favorites,
+                    customGroups = st.customGroups,
+                    hiddenCategories = st.hiddenCategories,
+                    hiddenChannels = st.hiddenChannels,
+                    watchProgress = st.watchProgress,
+                    watchedEpisodes = st.watchedEpisodes,
+                    watchlist = st.watchlist,
+                    epgOverrides = storage.loadEpgOverrides()
+                )
+                val outFile = storage.exportBackup(bundle)
+                _ui.value = _ui.value.copy(
+                    backupMessage = "Backup saved: ${outFile.name}",
+                    statusBanner = "Backup saved: ${outFile.name}"
+                )
+            } catch (e: Throwable) {
+                _ui.value = _ui.value.copy(backupMessage = "Backup error: ${e.message}")
+            }
+        }
+    }
+
+    fun restoreLatestBackup() {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val files = storage.listBackupFiles()
+                val latest = files.firstOrNull()
+                if (latest == null) {
+                    _ui.value = _ui.value.copy(backupMessage = "No backups found")
+                    return@launch
+                }
+                val bundle = storage.importBackup(latest)
+                if (bundle == null) {
+                    _ui.value = _ui.value.copy(backupMessage = "Backup file unreadable")
+                    return@launch
+                }
+                storage.saveSettings(bundle.settings)
+                storage.saveServers(bundle.servers)
+                storage.saveFavorites(bundle.favorites)
+                storage.saveCustomGroups(bundle.customGroups)
+                storage.saveHiddenCategories(bundle.hiddenCategories)
+                storage.saveHiddenChannels(bundle.hiddenChannels)
+                storage.saveWatchProgress(bundle.watchProgress)
+                storage.saveWatchedEpisodes(bundle.watchedEpisodes)
+                storage.saveWatchlist(bundle.watchlist)
+                storage.saveEpgOverrides(bundle.epgOverrides)
+
+                withContext(Dispatchers.Main) {
+                    applyAppThemePreset(bundle.settings.themeId)
+                    player.applySettings(bundle.settings)
+                    _ui.value = _ui.value.copy(
+                        appSettings = bundle.settings,
+                        themeId = bundle.settings.themeId,
+                        language = bundle.settings.language,
+                        favorites = bundle.favorites,
+                        customGroups = bundle.customGroups,
+                        hiddenCategories = bundle.hiddenCategories,
+                        hiddenChannels = bundle.hiddenChannels,
+                        recentChannelKeys = bundle.settings.recentChannelKeys,
+                        watchProgress = bundle.watchProgress,
+                        watchedEpisodes = bundle.watchedEpisodes,
+                        watchlist = bundle.watchlist,
+                        servers = bundle.servers.map { RuntimeServerState(profile = it, statusText = "Offline") },
+                        backupMessage = "Backup restored (${latest.name})",
+                        statusBanner = "Backup restored (${bundle.servers.size} servers)"
+                    )
+                }
+            } catch (e: Throwable) {
+                _ui.value = _ui.value.copy(backupMessage = "Restore error: ${e.message}")
             }
         }
     }

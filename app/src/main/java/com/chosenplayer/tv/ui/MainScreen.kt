@@ -136,6 +136,7 @@ fun ChosenPlayerAppRoot(
                             MainSection.SERIES -> SeriesWorkspace(vm = vm, state = state)
                             MainSection.RADIO -> RadioWorkspace(vm = vm, state = state)
                             MainSection.FAVORITES -> FavoritesWorkspace(vm = vm, state = state)
+                            MainSection.HISTORY -> HistoryWorkspace(vm = vm, state = state)
                             MainSection.RECORDINGS -> RecordingsWorkspace(vm = vm, recState = recState, files = recFiles, lang = lang)
                             MainSection.SERVERS -> ServersWorkspace(vm = vm, state = state)
                             MainSection.SETTINGS -> SettingsWorkspace(vm = vm, state = state)
@@ -216,6 +217,37 @@ fun ChosenPlayerAppRoot(
         )
     }
 
+    // Manage Groups & Hidden Categories Dialog (v2.0)
+    if (state.showManageGroupsDialog) {
+        val activeSrv = state.servers.firstOrNull { it.profile.id == state.activeServerId && it.connected }
+            ?: state.servers.firstOrNull { it.connected }
+        if (activeSrv != null) {
+            ManageGroupsDialog(
+                serverId = activeSrv.profile.id,
+                categories = activeSrv.liveCategories,
+                hiddenCategories = state.hiddenCategories,
+                customGroups = state.customGroups,
+                lang = lang,
+                onToggleHideCategory = { catId -> vm.toggleHideCategory(activeSrv.profile.id, catId) },
+                onUnhideAll = { vm.unhideAllCategoriesAndChannels() },
+                onCreateCustomGroup = { vm.createCustomGroup(it) },
+                onDeleteCustomGroup = { vm.deleteCustomGroup(it) },
+                onDismiss = { vm.closeManageGroupsDialog() }
+            )
+        }
+    }
+
+    // Parental Controls PIN Prompt Dialog (v2.0)
+    if (state.showPinDialog) {
+        PinPromptDialog(
+            mode = state.pinDialogMode,
+            errorText = state.pinError,
+            lang = lang,
+            onSubmit = { vm.submitPin(it) },
+            onDismiss = { vm.closePinDialog() }
+        )
+    }
+
     // Exit Confirmation Dialog (Fix #3)
     if (state.showExitDialog) {
         ExitConfirmDialog(
@@ -228,12 +260,19 @@ fun ChosenPlayerAppRoot(
     // VOD IMDb Movie Details Modal
     val vodDetails = state.vodDetailsItem
     if (vodDetails != null) {
+        val resumeMs = state.watchProgress[vodDetails.uniqueKey]?.positionMs ?: 0L
+        val inWl = state.watchlist.any { it.mediaKey == vodDetails.uniqueKey }
         VodDetailsDialog(
             movie = vodDetails,
             imdb = if (state.selectedVod?.uniqueKey == vodDetails.uniqueKey) state.selectedImdb else null,
             loadingImdb = state.imdbLoading,
+            resumePositionMs = resumeMs,
+            inWatchlist = inWl,
             lang = lang,
-            onPlay = { vm.playVod(vodDetails) },
+            onPlay = { vm.playVod(vodDetails, startPositionMs = resumeMs) },
+            onPlayFromStart = { vm.playVod(vodDetails, startPositionMs = 0L) },
+            onToggleWatchlist = { vm.toggleWatchlistVod(vodDetails) },
+            onOpenExternal = { vm.openVodInExternalPlayer(vodDetails) },
             onSubtitles = { vm.openSubtitlesSearch() },
             onDismiss = { vm.closeVodDetails() }
         )
@@ -242,6 +281,7 @@ fun ChosenPlayerAppRoot(
     // Series Details, Seasons & Episodes Modal
     val seriesDetails = state.seriesDetailsItem
     if (seriesDetails != null) {
+        val inWl = state.watchlist.any { it.mediaKey == seriesDetails.uniqueKey }
         SeriesDetailsDialog(
             series = seriesDetails,
             imdb = if (state.selectedSeries?.uniqueKey == seriesDetails.uniqueKey) state.selectedImdb else null,
@@ -251,15 +291,18 @@ fun ChosenPlayerAppRoot(
             seasons = state.seasons,
             selectedSeason = state.selectedSeason,
             episodes = state.episodes,
+            watchedEpisodes = state.watchedEpisodes,
+            inWatchlist = inWl,
             lang = lang,
             onSelectSeason = { vm.selectSeason(it) },
             onPlayEpisode = { ep -> vm.playEpisode(seriesDetails, ep) },
+            onToggleWatchlist = { vm.toggleWatchlistSeries(seriesDetails) },
             onSearchEpisodeSubtitles = { ep -> vm.openSubtitlesSearch(ep.seasonNumber, ep.episodeNumber) },
             onDismiss = { vm.closeSeriesDetails() }
         )
     }
 
-    // Long-press Channel Context Menu (Catchup / Record / Play / Favorites)
+    // Long-press Channel Context Menu (Catchup / Record / Play / Favorites / External / Custom Groups / Hide)
     val ctxChannel = state.contextMenuChannel
     if (ctxChannel != null) {
         ChannelActionsDialog(
@@ -267,6 +310,7 @@ fun ChosenPlayerAppRoot(
             isFavorite = ctxChannel.uniqueKey in state.favorites,
             isRecordingThisChannel = recState.isRecording && recState.channelKey == ctxChannel.uniqueKey,
             isRecordingAny = recState.isRecording,
+            customGroups = state.customGroups,
             lang = lang,
             onPlayFullscreen = {
                 vm.closeChannelContextMenu()
@@ -278,6 +322,9 @@ fun ChosenPlayerAppRoot(
                 vm.toggleFavorite(ctxChannel)
                 vm.closeChannelContextMenu()
             },
+            onOpenExternal = { vm.openChannelInExternalPlayer(ctxChannel) },
+            onHideChannel = { vm.toggleHideChannel(ctxChannel) },
+            onToggleCustomGroup = { gId -> vm.toggleChannelInCustomGroup(gId, ctxChannel) },
             onDismiss = { vm.closeChannelContextMenu() }
         )
     }
@@ -287,8 +334,8 @@ fun ChosenPlayerAppRoot(
             existing = state.editingServer,
             lang = lang,
             onDismiss = { vm.closeServerDialog() },
-            onSave = { id, name, type, url, user, pass, mac, epg ->
-                vm.saveServer(id, name, type, url, user, pass, mac, epg)
+            onSave = { id, name, type, url, user, pass, mac, epg, ua ->
+                vm.saveServer(id, name, type, url, user, pass, mac, epg, ua)
             }
         )
     }
@@ -420,6 +467,13 @@ private fun NavigationSidebar(
             selected = state.section == MainSection.FAVORITES,
             badge = state.favorites.size.takeIf { it > 0 }?.toString(),
             onClick = { onSelectSection(MainSection.FAVORITES) }
+        )
+        TvNavRailButton(
+            label = Loc.t("History", lang),
+            icon = Icons.Default.History,
+            selected = state.section == MainSection.HISTORY,
+            badge = state.recentChannelKeys.size.takeIf { it > 0 }?.toString(),
+            onClick = { onSelectSection(MainSection.HISTORY) }
         )
         TvNavRailButton(
             label = Loc.t("Recordings", lang),
@@ -907,6 +961,15 @@ private fun LiveTvWorkspace(
                         .padding(8.dp),
                     verticalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
+                    item(key = "cat_manage") {
+                        TvActionButton(
+                            text = Loc.t("Manage Groups", lang),
+                            icon = Icons.Default.Tune,
+                            accentColor = NavySurface,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = { vm.openManageGroupsDialog() }
+                        )
+                    }
                     item(key = "cat_all") {
                         TvFocusCardStateful(
                             onClick = { vm.selectCategory("*") },
@@ -923,7 +986,26 @@ private fun LiveTvWorkspace(
                             )
                         }
                     }
-                    itemsIndexed(activeServer.liveCategories, key = { idx, c -> "${idx}_${c.id}" }) { _, cat ->
+                    itemsIndexed(state.customGroups, key = { idx, g -> "cg_${idx}_${g.id}" }) { _, grp ->
+                        val cid = "custom:${grp.id}"
+                        TvFocusCardStateful(
+                            onClick = { vm.selectCategory(cid) },
+                            onFocused = { vm.onCategoryFocused(cid) },
+                            selected = state.selectedCategoryId == cid && state.liveSearchQuery.isBlank(),
+                            modifier = Modifier.fillMaxWidth()
+                        ) { focused ->
+                            TvMarqueeText(
+                                text = "★ ${grp.name} (${grp.channelKeys.size})",
+                                isFocused = focused,
+                                color = RoyalGoldLight,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp)
+                            )
+                        }
+                    }
+                    val visibleLiveCats = activeServer.liveCategories.filter { "${activeServer.profile.id}|${it.id}" !in state.hiddenCategories }
+                    itemsIndexed(visibleLiveCats, key = { idx, c -> "${idx}_${c.id}" }) { _, cat ->
                         TvFocusCardStateful(
                             onClick = { vm.selectCategory(cat.id) },
                             onFocused = { vm.onCategoryFocused(cat.id) },
@@ -1587,6 +1669,41 @@ private fun VodWorkspace(vm: AppViewModel, state: AppUiState) {
             }
         }
 
+        val continueVod = remember(state.watchProgress) { vm.getContinueWatchingForType("vod") }
+        val vodWatchlist = remember(state.watchlist) { state.watchlist.filter { it.mediaType == "vod" } }
+        if (state.vodSearchQuery.isBlank() && (continueVod.isNotEmpty() || vodWatchlist.isNotEmpty())) {
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                itemsIndexed(continueVod, key = { idx, e -> "cw_${idx}_${e.mediaKey}" }) { _, entry ->
+                    TvFocusCard(
+                        onClick = { vm.resumeVodFromEntry(entry) },
+                        modifier = Modifier.width(205.dp)
+                    ) {
+                        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("▶ ${Loc.t("Continue Watching", lang)}", color = RoyalGoldLight, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
+                            Text(entry.title, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            LinearProgressIndicator(
+                                progress = { entry.progressFraction },
+                                color = RoyalGold,
+                                trackColor = NavyDeep,
+                                modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(3.dp))
+                            )
+                        }
+                    }
+                }
+                itemsIndexed(vodWatchlist, key = { idx, w -> "wl_${idx}_${w.mediaKey}" }) { _, wl ->
+                    TvFocusCard(
+                        onClick = { vm.openWatchlistVod(wl) },
+                        modifier = Modifier.width(185.dp)
+                    ) {
+                        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("★ ${Loc.t("Watchlist", lang)}", color = TurqBright, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
+                            Text(wl.title, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            }
+        }
+
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             if (state.vodLoading) {
                 CircularProgressIndicator(color = RoyalGold, modifier = Modifier.align(Alignment.Center))
@@ -1777,6 +1894,23 @@ private fun SeriesWorkspace(vm: AppViewModel, state: AppUiState) {
                         accentColor = if (state.seriesCategoryId == cat.id) TurqAccent else NavySurface,
                         onClick = { vm.loadSeries(cat.id, "") }
                     )
+                }
+            }
+        }
+
+        val seriesWatchlist = remember(state.watchlist) { state.watchlist.filter { it.mediaType == "series" } }
+        if (state.seriesSearchQuery.isBlank() && seriesWatchlist.isNotEmpty()) {
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                itemsIndexed(seriesWatchlist, key = { idx, w -> "swl_${idx}_${w.mediaKey}" }) { _, wl ->
+                    TvFocusCard(
+                        onClick = { vm.openWatchlistSeries(wl) },
+                        modifier = Modifier.width(195.dp)
+                    ) {
+                        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("★ ${Loc.t("Watchlist", lang)}", color = TurqBright, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
+                            Text(wl.title, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
                 }
             }
         }
@@ -2126,6 +2260,78 @@ private fun FavoritesWorkspace(vm: AppViewModel, state: AppUiState) {
     }
 }
 
+
+// ==================== 6B. HISTORY / RECENT CHANNELS WORKSPACE (v2.0) ====================
+
+@Composable
+private fun HistoryWorkspace(vm: AppViewModel, state: AppUiState) {
+    val lang = state.language
+    val recentChannels = remember(state.recentChannelKeys, state.servers) { vm.getRecentChannels() }
+
+    if (recentChannels.isEmpty()) {
+        EmptyStatePrompt(Loc.t("No recent channels", lang), Loc.t("Live TV", lang)) {
+            vm.setSection(MainSection.LIVE_TV)
+        }
+        return
+    }
+
+    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "${Loc.t("Recent Channels", lang)} (${recentChannels.size})",
+                color = RoyalGoldLight,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.ExtraBold
+            )
+            if (state.previousChannelKey != null) {
+                TvActionButton(
+                    text = Loc.t("Previous Channel", lang),
+                    icon = Icons.Default.History,
+                    accentColor = TurqAccent,
+                    onClick = { vm.switchToPreviousChannel() }
+                )
+            }
+        }
+
+        LazyVerticalGrid(
+            columns = GridCells.Adaptive(minSize = 230.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.weight(1f)
+        ) {
+            itemsIndexed(recentChannels, key = { idx, ch -> "hist_${idx}_${ch.uniqueKey}" }) { _, ch ->
+                TvFocusCardStateful(
+                    onClick = { vm.playChannel(ch, goFullscreen = true) },
+                    onLongClick = { vm.openChannelContextMenu(ch) },
+                    modifier = Modifier.fillMaxWidth()
+                ) { focused ->
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(Icons.Default.History, contentDescription = null, tint = RoyalGold, modifier = Modifier.size(20.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            TvMarqueeText(
+                                text = ch.name,
+                                isFocused = focused,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp
+                            )
+                            Text(ch.categoryName, color = TextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        Icon(Icons.Default.PlayArrow, contentDescription = null, tint = TurqBright)
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ==================== 7. RECORDINGS WORKSPACE ====================
 
 @Composable
@@ -2373,6 +2579,133 @@ private fun SettingsWorkspace(vm: AppViewModel, state: AppUiState) {
                     accentColor = if (lang == "he") RoyalGold else NavySurface,
                     contentColor = if (lang == "he") NavyDeep else Color.White,
                     onClick = { vm.setLanguage("he") }
+                )
+            }
+        }
+
+        // Sleep Timer Card (v2.0)
+        SettingsCard(
+            title = Loc.t("Sleep Timer", lang) + if (state.sleepTimerRemainingMin > 0) " · ${state.sleepTimerRemainingMin} ${Loc.t("min", lang)}" else ""
+        ) {
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                val options = listOf(0, 15, 30, 45, 60, 90, 120)
+                itemsIndexed(options, key = { _, m -> "st_$m" }) { _, mins ->
+                    val isSel = (mins == 0 && state.sleepTimerRemainingMin == 0) ||
+                        (mins > 0 && state.sleepTimerRemainingMin in (mins - 5)..mins)
+                    TvActionButton(
+                        text = if (mins == 0) Loc.t("Off", lang) else "$mins ${Loc.t("min", lang)}",
+                        accentColor = if (isSel) RoyalGold else NavySurface,
+                        contentColor = if (isSel) NavyDeep else Color.White,
+                        onClick = { vm.setSleepTimerMinutes(mins) }
+                    )
+                }
+            }
+        }
+
+        // Advanced Player Settings Card (v2.0: AFR, Buffer, Decoder, Tunneling, Passthrough, Audio Offset, Global UA)
+        SettingsCard(title = Loc.t("Player Settings", lang)) {
+            val s = state.appSettings
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("${Loc.t("Buffer Size", lang)}:", color = TextSecondary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                listOf("small" to Loc.t("Small", lang), "medium" to Loc.t("Medium", lang), "large" to Loc.t("Large", lang)).forEach { (id, lbl) ->
+                    TvActionButton(
+                        text = lbl,
+                        accentColor = if (s.bufferSize == id) TurqAccent else NavySurface,
+                        onClick = { vm.updatePlayerSettings { it.copy(bufferSize = id) } }
+                    )
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("${Loc.t("Decoder", lang)}:", color = TextSecondary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                listOf("hardware" to Loc.t("Hardware", lang), "software" to Loc.t("Software", lang)).forEach { (id, lbl) ->
+                    TvActionButton(
+                        text = lbl,
+                        accentColor = if (s.decoderMode == id) TurqAccent else NavySurface,
+                        onClick = { vm.updatePlayerSettings { it.copy(decoderMode = id) } }
+                    )
+                }
+            }
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                item(key = "ps_afr") {
+                    TvActionButton(
+                        text = (if (s.enableAfr) "✓ " else "") + Loc.t("Auto Frame Rate (AFR)", lang),
+                        accentColor = if (s.enableAfr) TurqAccent else NavySurface,
+                        onClick = { vm.updatePlayerSettings { it.copy(enableAfr = !it.enableAfr) } }
+                    )
+                }
+                item(key = "ps_tun") {
+                    TvActionButton(
+                        text = (if (s.enableTunneling) "✓ " else "") + Loc.t("Tunneling", lang),
+                        accentColor = if (s.enableTunneling) TurqAccent else NavySurface,
+                        onClick = { vm.updatePlayerSettings { it.copy(enableTunneling = !it.enableTunneling) } }
+                    )
+                }
+                item(key = "ps_pass") {
+                    TvActionButton(
+                        text = (if (s.enableAudioPassthrough) "✓ " else "") + Loc.t("Audio Passthrough", lang),
+                        accentColor = if (s.enableAudioPassthrough) TurqAccent else NavySurface,
+                        onClick = { vm.updatePlayerSettings { it.copy(enableAudioPassthrough = !it.enableAudioPassthrough) } }
+                    )
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("${Loc.t("Audio Offset", lang)}: ${s.audioOffsetMs} ms", color = TextSecondary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                TvActionButton(text = "-50ms", accentColor = NavySurface, onClick = { vm.updatePlayerSettings { it.copy(audioOffsetMs = (it.audioOffsetMs - 50).coerceAtLeast(-2000)) } })
+                TvActionButton(text = "0ms", accentColor = NavySurface, onClick = { vm.updatePlayerSettings { it.copy(audioOffsetMs = 0) } })
+                TvActionButton(text = "+50ms", accentColor = NavySurface, onClick = { vm.updatePlayerSettings { it.copy(audioOffsetMs = (it.audioOffsetMs + 50).coerceAtMost(2000)) } })
+            }
+        }
+
+        // Parental Controls Card (v2.0)
+        SettingsCard(title = Loc.t("Parental Controls", lang)) {
+            val s = state.appSettings
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TvActionButton(
+                    text = if (s.parentalPin.isEmpty()) Loc.t("Set PIN", lang) else "${Loc.t("Set PIN", lang)} (✓)",
+                    icon = Icons.Default.Lock,
+                    accentColor = if (s.parentalPin.isNotEmpty()) TurqAccent else NavySurface,
+                    onClick = { vm.openSetPinDialog() }
+                )
+                if (s.parentalPin.isNotEmpty()) {
+                    TvActionButton(
+                        text = (if (s.parentalLockVod) "✓ " else "") + Loc.t("Lock VOD & Series", lang),
+                        accentColor = if (s.parentalLockVod) RoyalGold else NavySurface,
+                        contentColor = if (s.parentalLockVod) NavyDeep else Color.White,
+                        onClick = { vm.updatePlayerSettings { it.copy(parentalLockVod = !it.parentalLockVod) } }
+                    )
+                    TvActionButton(
+                        text = (if (s.parentalLockSettings) "✓ " else "") + Loc.t("Lock Settings", lang),
+                        accentColor = if (s.parentalLockSettings) RoyalGold else NavySurface,
+                        contentColor = if (s.parentalLockSettings) NavyDeep else Color.White,
+                        onClick = { vm.updatePlayerSettings { it.copy(parentalLockSettings = !it.parentalLockSettings) } }
+                    )
+                    TvActionButton(
+                        text = Loc.t("Clear PIN", lang),
+                        accentColor = DangerRed.copy(alpha = 0.8f),
+                        onClick = { vm.clearParentalPin() }
+                    )
+                }
+            }
+        }
+
+        // Backup & Restore Card (v2.0)
+        SettingsCard(title = Loc.t("Backup & Restore", lang)) {
+            if (state.backupMessage.isNotBlank()) {
+                Text(state.backupMessage, color = RoyalGoldLight, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                TvActionButton(
+                    text = Loc.t("Create Backup", lang),
+                    icon = Icons.Default.Backup,
+                    accentColor = RoyalGold,
+                    contentColor = NavyDeep,
+                    onClick = { vm.createBackup() }
+                )
+                TvActionButton(
+                    text = Loc.t("Restore Latest Backup", lang),
+                    icon = Icons.Default.Restore,
+                    accentColor = TurqAccent,
+                    onClick = { vm.restoreLatestBackup() }
                 )
             }
         }

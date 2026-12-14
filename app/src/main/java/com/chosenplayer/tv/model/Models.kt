@@ -20,7 +20,8 @@ data class ServerProfile(
     val protectedMac: String = "",
     val protectedPassword: String = "",
     val customEpgUrl: String = "",
-    val epgOffsetMinutes: Int = 0
+    val epgOffsetMinutes: Int = 0,
+    val customUserAgent: String = ""
 )
 
 data class RuntimeServerState(
@@ -197,6 +198,45 @@ data class RecordingFileItem(
 )
 
 @Serializable
+data class CustomGroup(
+    val id: String = UUID.randomUUID().toString().replace("-", ""),
+    val name: String = "",
+    val channelKeys: List<String> = emptyList()
+)
+
+@Serializable
+data class WatchProgressEntry(
+    val mediaKey: String = "",
+    val serverId: String = "",
+    val mediaType: String = "vod", // "vod" or "episode"
+    val itemId: String = "",
+    val seriesId: String = "",
+    val title: String = "",
+    val subtitle: String = "",
+    val posterUrl: String = "",
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val seasonNumber: Int = 0,
+    val episodeNumber: Int = 0,
+    val updatedAtMs: Long = 0L
+) {
+    val progressFraction: Float
+        get() = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
+}
+
+@Serializable
+data class WatchlistEntry(
+    val mediaKey: String = "",
+    val serverId: String = "",
+    val mediaType: String = "vod", // "vod" or "series"
+    val itemId: String = "",
+    val title: String = "",
+    val posterUrl: String = "",
+    val year: String = "",
+    val rating: String = ""
+)
+
+@Serializable
 data class AppSettings(
     val language: String = "en",
     val languageChosenByUser: Boolean = false,
@@ -205,7 +245,38 @@ data class AppSettings(
     val lastServerId: String = "",
     val lastChannelByServer: Map<String, String> = emptyMap(),
     val lastCategoryByServer: Map<String, String> = emptyMap(),
-    val themeId: String = "coronation"
+    val themeId: String = "coronation",
+    // v2.0 Player & Power-User settings
+    val bufferSize: String = "medium", // small, medium, large
+    val decoderMode: String = "hardware", // hardware, software
+    val enableAfr: Boolean = false,
+    val enableTunneling: Boolean = false,
+    val enableAudioPassthrough: Boolean = false,
+    val audioOffsetMs: Int = 0,
+    val globalUserAgent: String = "",
+    // v2.0 Parental Controls
+    val parentalPin: String = "",
+    val parentalLockVod: Boolean = false,
+    val parentalLockSettings: Boolean = false,
+    val lockedCategories: Set<String> = emptySet(),
+    // v2.0 Recent channel history
+    val recentChannelKeys: List<String> = emptyList()
+)
+
+@Serializable
+data class BackupBundle(
+    val version: Int = 2,
+    val exportedAtMs: Long = 0L,
+    val settings: AppSettings = AppSettings(),
+    val servers: List<ServerProfile> = emptyList(),
+    val favorites: Set<String> = emptySet(),
+    val customGroups: List<CustomGroup> = emptyList(),
+    val hiddenCategories: Set<String> = emptySet(),
+    val hiddenChannels: Set<String> = emptySet(),
+    val watchProgress: Map<String, WatchProgressEntry> = emptyMap(),
+    val watchedEpisodes: Set<String> = emptySet(),
+    val watchlist: List<WatchlistEntry> = emptyList(),
+    val epgOverrides: Map<String, EpgOverride> = emptyMap()
 )
 
 data class UpdateReleaseInfo(

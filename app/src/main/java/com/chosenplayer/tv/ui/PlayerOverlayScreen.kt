@@ -362,7 +362,9 @@ fun FullscreenControlsOverlay(
                                     true
                                 }
                                 FullscreenDrawerMode.NONE -> {
-                                    showInfoBanner = true; infoBannerNonce++
+                                    if (!vm.switchToPreviousChannel()) {
+                                        showInfoBanner = true; infoBannerNonce++
+                                    }
                                     true
                                 }
                             }
@@ -758,14 +760,59 @@ fun FullscreenControlsOverlay(
                                 modifier = Modifier.weight(1f)
                             )
                             Row(
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(7.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
+                                val q = pState.quality
+                                if (q.resolutionBadge.isNotEmpty()) {
+                                    Text(
+                                        text = q.resolutionBadge,
+                                        color = NavyDeep,
+                                        fontWeight = FontWeight.Black,
+                                        fontSize = 11.sp,
+                                        modifier = Modifier
+                                            .background(RoyalGold, RoundedCornerShape(6.dp))
+                                            .padding(horizontal = 7.dp, vertical = 2.dp)
+                                    )
+                                }
+                                if (q.fpsBadge.isNotEmpty()) {
+                                    Text(
+                                        text = q.fpsBadge,
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 11.sp,
+                                        modifier = Modifier
+                                            .background(NavySurface, RoundedCornerShape(6.dp))
+                                            .padding(horizontal = 7.dp, vertical = 2.dp)
+                                    )
+                                }
+                                if (q.audioBadge.isNotEmpty()) {
+                                    Text(
+                                        text = q.audioBadge,
+                                        color = TurqBright,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 11.sp,
+                                        modifier = Modifier
+                                            .background(NavySurface, RoundedCornerShape(6.dp))
+                                            .padding(horizontal = 7.dp, vertical = 2.dp)
+                                    )
+                                }
+                                if (appState.sleepTimerRemainingMin > 0) {
+                                    Text(
+                                        text = "🌙 ${appState.sleepTimerRemainingMin}m",
+                                        color = RoyalGoldLight,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 11.sp,
+                                        modifier = Modifier
+                                            .background(NavySurface, RoundedCornerShape(6.dp))
+                                            .padding(horizontal = 7.dp, vertical = 2.dp)
+                                    )
+                                }
                                 Text(
-                                    text = Loc.t("◄ Channels · ▲▼ Zap", lang),
-                                    color = TextMuted,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold
+                                    text = timeFmt.format(Date()),
+                                    color = Color.White,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 13.sp
                                 )
                                 Text(
                                     text = "● LIVE",
@@ -927,6 +974,12 @@ fun FullscreenControlsOverlay(
                         icon = Icons.Default.Tune,
                         accentColor = NavySurface,
                         onClick = { showTracksDialog = true }
+                    )
+                    TvActionButton(
+                        text = Loc.t("External Player", lang),
+                        icon = Icons.Default.OpenInNew,
+                        accentColor = NavySurface,
+                        onClick = { vm.openCurrentInExternalPlayer() }
                     )
                 }
             }

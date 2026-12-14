@@ -1,14 +1,14 @@
 package com.chosenplayer.tv.storage
 
 import android.content.Context
-import com.chosenplayer.tv.model.AppSettings
-import com.chosenplayer.tv.model.EpgOverride
-import com.chosenplayer.tv.model.EpgSourceConfig
-import com.chosenplayer.tv.model.ImdbMeta
-import com.chosenplayer.tv.model.ServerProfile
+import android.os.Environment
+import com.chosenplayer.tv.model.*
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class AppStorage(private val context: Context) {
     private val json = Json {
@@ -19,6 +19,12 @@ class AppStorage(private val context: Context) {
 
     val dataDir: File get() = context.filesDir
     val cacheDir: File get() = context.cacheDir
+
+    val backupsDir: File
+        get() {
+            val ext = context.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS) ?: dataDir
+            return File(ext, "ChosenBackups").apply { mkdirs() }
+        }
 
     private fun file(name: String): File = File(dataDir, name)
 
@@ -36,6 +42,52 @@ class AppStorage(private val context: Context) {
 
     fun loadImdbCache(): Map<String, ImdbMeta> = readOrDefault("imdb-cache.json", emptyMap())
     fun saveImdbCache(map: Map<String, ImdbMeta>) = write("imdb-cache.json", map)
+
+    // v2.0 Persistence: Custom Groups, Hidden Categories/Channels, Watch Progress, Watched Episodes, Watchlist
+    fun loadCustomGroups(): List<CustomGroup> = readOrDefault("custom-groups.json", emptyList())
+    fun saveCustomGroups(list: List<CustomGroup>) = write("custom-groups.json", list)
+
+    fun loadHiddenCategories(): Set<String> = readOrDefault("hidden-categories.json", emptySet())
+    fun saveHiddenCategories(set: Set<String>) = write("hidden-categories.json", set)
+
+    fun loadHiddenChannels(): Set<String> = readOrDefault("hidden-channels.json", emptySet())
+    fun saveHiddenChannels(set: Set<String>) = write("hidden-channels.json", set)
+
+    fun loadWatchProgress(): Map<String, WatchProgressEntry> = readOrDefault("watch-progress.json", emptyMap())
+    fun saveWatchProgress(map: Map<String, WatchProgressEntry>) = write("watch-progress.json", map)
+
+    fun loadWatchedEpisodes(): Set<String> = readOrDefault("watched-episodes.json", emptySet())
+    fun saveWatchedEpisodes(set: Set<String>) = write("watched-episodes.json", set)
+
+    fun loadWatchlist(): List<WatchlistEntry> = readOrDefault("watchlist.json", emptyList())
+    fun saveWatchlist(list: List<WatchlistEntry>) = write("watchlist.json", list)
+
+    fun exportBackup(bundle: BackupBundle): File {
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val encoded = json.encodeToString(bundle)
+        val stamped = File(backupsDir, "ChosenPlayer_Backup_$stamp.json")
+        stamped.writeText(encoded, Charsets.UTF_8)
+        val latest = File(backupsDir, "ChosenPlayer_Backup_Latest.json")
+        latest.writeText(encoded, Charsets.UTF_8)
+        return stamped
+    }
+
+    fun listBackupFiles(): List<File> {
+        return backupsDir.listFiles()
+            ?.filter { it.isFile && it.name.endsWith(".json", ignoreCase = true) }
+            ?.sortedByDescending { it.lastModified() }
+            ?: emptyList()
+    }
+
+    fun importBackup(file: File): BackupBundle? {
+        if (!file.exists()) return null
+        return try {
+            val txt = file.readText(Charsets.UTF_8).trimStart('\uFEFF')
+            if (txt.isBlank()) null else json.decodeFromString<BackupBundle>(txt)
+        } catch (_: Exception) {
+            null
+        }
+    }
 
     fun loadBundledEpgSources(): List<EpgSourceConfig> {
         return try {

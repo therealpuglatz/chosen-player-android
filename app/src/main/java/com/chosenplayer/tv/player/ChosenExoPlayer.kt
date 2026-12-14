@@ -1,6 +1,7 @@
 package com.chosenplayer.tv.player
 
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -14,6 +15,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.Timeline
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
+import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultDataSource
@@ -28,13 +30,16 @@ import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import androidx.media3.ui.AspectRatioFrameLayout
+import com.chosenplayer.tv.model.AppSettings
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import java.io.File
+import java.util.Locale
 import java.util.concurrent.TimeUnit
+import kotlin.math.roundToInt
 
 data class MediaTrackOption(
     val groupIndex: Int,
@@ -48,6 +53,38 @@ data class PlayerProgress(
     val durationMs: Long = 0L
 )
 
+data class StreamQualityInfo(
+    val width: Int = 0,
+    val height: Int = 0,
+    val fps: Float = 0f,
+    val videoCodec: String = "",
+    val audioChannels: Int = 0,
+    val audioCodec: String = ""
+) {
+    val resolutionBadge: String
+        get() = when {
+            height >= 2000 || width >= 3800 -> "4K"
+            height >= 1000 -> "1080p"
+            height >= 700 -> "720p"
+            height > 0 -> "${height}p"
+            else -> ""
+        }
+
+    val fpsBadge: String
+        get() = if (fps >= 15f) "${fps.roundToInt()}fps" else ""
+
+    val audioBadge: String
+        get() = when {
+            audioChannels >= 6 -> "5.1"
+            audioChannels == 2 -> "Stereo"
+            audioChannels == 1 -> "Mono"
+            else -> ""
+        }
+
+    val hasAny: Boolean
+        get() = resolutionBadge.isNotEmpty() || fpsBadge.isNotEmpty() || audioBadge.isNotEmpty()
+}
+
 data class PlayerUiState(
     val title: String = "",
     val subtitle: String = "",
@@ -56,6 +93,7 @@ data class PlayerUiState(
     val isBuffering: Boolean = false,
     val errorMessage: String? = null,
     val resizeMode: Int = AspectRatioFrameLayout.RESIZE_MODE_FIT,
+    val quality: StreamQualityInfo = StreamQualityInfo(),
     val audioTracks: List<MediaTrackOption> = emptyList(),
     val subtitleTracks: List<MediaTrackOption> = emptyList()
 )
@@ -67,6 +105,23 @@ class ChosenExoPlayer(private val context: Context) {
         private const val UA_VLC = "VLC/3.0.20 LibVLC/3.0.20"
         private const val UA_LAVF = "Lavf/60.16.100"
         private const val UA_CHROME = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+
+        fun openInExternalPlayer(context: Context, url: String, title: String): Boolean {
+            return try {
+                val intent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(Uri.parse(url), "video/*")
+                    putExtra("title", title)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                val chooser = Intent.createChooser(intent, title).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(chooser)
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
     }
 
     private val streamHttpClient: OkHttpClient = OkHttpClient.Builder()
@@ -79,7 +134,6 @@ class ChosenExoPlayer(private val context: Context) {
         .retryOnConnectionFailure(true)
         .build()
 
-    // Dual HTTP stacks: OkHttp + Android native DefaultHttpDataSource (fixes 403/405 on picky IPTV load balancers!)
     private val okHttpFactory = OkHttpDataSource.Factory(streamHttpClient)
         .setUserAgent(UA_VLC)
 
@@ -90,6 +144,8 @@ class ChosenExoPlayer(private val context: Context) {
         .setAllowCrossProtocolRedirects(true)
 
     @Volatile private var useNativeHttp: Boolean = false
+    @Volatile private var configuredGlobalUa: String = ""
+    @Volatile private var configuredAudioOffsetMs: Int = 0
 
     private val dynamicHttpFactory = DataSource.Factory {
         if (useNativeHttp) nativeHttpFactory.createDataSource() else okHttpFactory.createDataSource()
@@ -97,7 +153,6 @@ class ChosenExoPlayer(private val context: Context) {
 
     private val dataSourceFactory = DefaultDataSource.Factory(context, dynamicHttpFactory)
 
-    // Smooth MPEG-TS extraction for IPTV streams with non-IDR keyframes (prevents periodic Live TV freezes!)
     private val extractorsFactory = DefaultExtractorsFactory()
         .setConstantBitrateSeekingEnabled(true)
         .setTsExtractorFlags(
@@ -123,12 +178,7 @@ class ChosenExoPlayer(private val context: Context) {
         .setHandleAudioBecomingNoisy(true)
         .setLoadControl(
             DefaultLoadControl.Builder()
-                .setBufferDurationsMs(
-                    /* minBufferMs = */ 15_000,
-                    /* maxBufferMs = */ 50_000,
-                    /* bufferForPlaybackMs = */ 1_500,
-                    /* bufferForPlaybackAfterRebufferMs = */ 2_500
-                )
+                .setBufferDurationsMs(15_000, 50_000, 1_500, 2_500)
                 .setBackBuffer(5_000, false)
                 .setPrioritizeTimeOverSizeThresholds(true)
                 .build()
@@ -141,7 +191,8 @@ class ChosenExoPlayer(private val context: Context) {
     private val _progress = MutableStateFlow(PlayerProgress())
     val progress: StateFlow<PlayerProgress> = _progress
 
-    private var currentUrl: String = ""
+    var currentUrl: String = ""
+        private set
     private var currentHeaders: Map<String, String> = emptyMap()
     private var currentSubtitleFile: File? = null
     private var currentSubtitleLang: String = "he"
@@ -195,6 +246,15 @@ class ChosenExoPlayer(private val context: Context) {
                 }
             }
 
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (videoSize.width > 0 && videoSize.height > 0) {
+                    val curQ = _state.value.quality
+                    _state.value = _state.value.copy(
+                        quality = curQ.copy(width = videoSize.width, height = videoSize.height)
+                    )
+                }
+            }
+
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 _state.value = _state.value.copy(isPlaying = isPlaying)
             }
@@ -206,7 +266,6 @@ class ChosenExoPlayer(private val context: Context) {
             override fun onPlayerError(error: PlaybackException) {
                 cancelStallWatchdog()
                 val httpCode = extractHttpResponseCode(error)
-                // Automatically retry 401/403/405/404/408 across alternate IPTV header/HTTP stacks!
                 if (currentUrl.startsWith("http", ignoreCase = true) && tryNextFallbackProfile(httpCode)) {
                     return
                 }
@@ -219,6 +278,32 @@ class ChosenExoPlayer(private val context: Context) {
                 )
             }
         })
+    }
+
+    fun applySettings(settings: AppSettings) {
+        configuredGlobalUa = settings.globalUserAgent.trim()
+        configuredAudioOffsetMs = settings.audioOffsetMs
+
+        // AFR (Auto Frame Rate)
+        exoPlayer.videoChangeFrameRateStrategy = if (settings.enableAfr) {
+            C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS
+        } else {
+            C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF
+        }
+
+        // Tunneling & Audio Passthrough/Offload via TrackSelectionParameters
+        val paramsBuilder = exoPlayer.trackSelectionParameters.buildUpon()
+            .setTunnelingEnabled(settings.enableTunneling)
+
+        val offloadPrefs = if (settings.enableAudioPassthrough) {
+            androidx.media3.common.TrackSelectionParameters.AudioOffloadPreferences.Builder()
+                .setAudioOffloadMode(androidx.media3.common.TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_ENABLED)
+                .build()
+        } else {
+            androidx.media3.common.TrackSelectionParameters.AudioOffloadPreferences.DEFAULT
+        }
+        paramsBuilder.setAudioOffloadPreferences(offloadPrefs)
+        exoPlayer.trackSelectionParameters = paramsBuilder.build()
     }
 
     private fun extractHttpResponseCode(error: PlaybackException): Int? {
@@ -246,32 +331,27 @@ class ChosenExoPlayer(private val context: Context) {
 
         when (retryStage) {
             1 -> {
-                // Profile 1: Native Android HttpURLConnection + clean VLC User-Agent (fixes most 403 & 405!)
                 nextNative = true
                 nextUrl = currentUrl
-                nextHeaders = mapOf("User-Agent" to UA_VLC)
+                nextHeaders = mapOf("User-Agent" to (configuredGlobalUa.ifBlank { UA_VLC }))
             }
             2 -> {
-                // Profile 2: Native Android HttpURLConnection + FFmpeg Lavf UA (TiviMate / Smarters style)
                 nextNative = true
                 nextUrl = currentUrl
                 nextHeaders = mapOf("User-Agent" to UA_LAVF)
             }
             3 -> {
-                // Profile 3: Native Android HttpURLConnection + original portal headers (Cookie / Referer / MAG UA)
                 if (currentHeaders.isEmpty()) return tryNextFallbackProfile(httpCode)
                 nextNative = true
                 nextUrl = currentUrl
                 nextHeaders = currentHeaders
             }
             4 -> {
-                // Profile 4: OkHttp + Desktop Chrome UA (bypasses Cloudflare bot checks on VOD CDNs)
                 nextNative = false
                 nextUrl = currentUrl
                 nextHeaders = mapOf("User-Agent" to UA_CHROME)
             }
             5 -> {
-                // Profile 5: For Live TV .ts <-> .m3u8 swap (fixes Xtream/Stalker panels returning 405 on .ts)
                 if (!st.isLive) return false
                 val swapped = swapLiveExtension(currentUrl) ?: return false
                 nextNative = true
@@ -324,6 +404,7 @@ class ChosenExoPlayer(private val context: Context) {
             isPlaying = false,
             isBuffering = true,
             errorMessage = null,
+            quality = StreamQualityInfo(),
             audioTracks = emptyList(),
             subtitleTracks = emptyList()
         )
@@ -349,7 +430,8 @@ class ChosenExoPlayer(private val context: Context) {
         isLive: Boolean,
         externalSubtitleFile: File? = null,
         externalSubtitleLang: String = "he",
-        startPositionMs: Long = 0L
+        startPositionMs: Long = 0L,
+        customUserAgent: String = ""
     ) {
         val cleanUrl = url.trim()
         val lower = cleanUrl.lowercase()
@@ -371,12 +453,14 @@ class ChosenExoPlayer(private val context: Context) {
             subtitle = subtitle,
             isLive = isLive,
             isBuffering = true,
-            errorMessage = null
+            errorMessage = null,
+            quality = StreamQualityInfo()
         )
 
-        // Start cleanly with OkHttp + clean headers (or provided UA without X-User-Agent that triggers 403/405)
         val initialHeaders = HashMap<String, String>()
-        val ua = headers["User-Agent"]?.takeIf { it.isNotBlank() } ?: UA_VLC
+        val ua = customUserAgent.trim()
+            .ifBlank { configuredGlobalUa }
+            .ifBlank { headers["User-Agent"]?.takeIf { it.isNotBlank() } ?: UA_VLC }
         initialHeaders["User-Agent"] = ua
         headers["Referer"]?.takeIf { it.isNotBlank() }?.let { initialHeaders["Referer"] = it }
 
@@ -532,24 +616,45 @@ class ChosenExoPlayer(private val context: Context) {
     private fun refreshTracks(tracks: Tracks) {
         val audio = ArrayList<MediaTrackOption>()
         val subs = ArrayList<MediaTrackOption>()
+        var q = _state.value.quality
+
         tracks.groups.forEachIndexed { gIdx, group ->
             for (tIdx in 0 until group.length) {
                 if (!group.isTrackSupported(tIdx)) continue
                 val fmt = group.getTrackFormat(tIdx)
+                val selected = group.isTrackSelected(tIdx)
                 val label = buildString {
                     if (!fmt.label.isNullOrBlank()) append(fmt.label)
-                    else if (!fmt.language.isNullOrBlank()) append(fmt.language!!.uppercase())
+                    else if (!fmt.language.isNullOrBlank()) append(fmt.language!!.uppercase(Locale.ROOT))
                     else append("Track ${tIdx + 1}")
                     if (fmt.channelCount > 0) append(" (${fmt.channelCount}ch)")
                 }
-                val opt = MediaTrackOption(gIdx, tIdx, label, group.isTrackSelected(tIdx))
+                val opt = MediaTrackOption(gIdx, tIdx, label, selected)
                 when (group.type) {
-                    C.TRACK_TYPE_AUDIO -> audio.add(opt)
+                    C.TRACK_TYPE_VIDEO -> {
+                        if (selected) {
+                            q = q.copy(
+                                width = if (fmt.width > 0) fmt.width else q.width,
+                                height = if (fmt.height > 0) fmt.height else q.height,
+                                fps = if (fmt.frameRate > 0f) fmt.frameRate else q.fps,
+                                videoCodec = (fmt.sampleMimeType ?: "").substringAfter('/').uppercase(Locale.ROOT)
+                            )
+                        }
+                    }
+                    C.TRACK_TYPE_AUDIO -> {
+                        audio.add(opt)
+                        if (selected) {
+                            q = q.copy(
+                                audioChannels = if (fmt.channelCount > 0) fmt.channelCount else q.audioChannels,
+                                audioCodec = (fmt.sampleMimeType ?: "").substringAfter('/').uppercase(Locale.ROOT)
+                            )
+                        }
+                    }
                     C.TRACK_TYPE_TEXT -> subs.add(opt)
                 }
             }
         }
-        _state.value = _state.value.copy(audioTracks = audio, subtitleTracks = subs)
+        _state.value = _state.value.copy(quality = q, audioTracks = audio, subtitleTracks = subs)
     }
 
     fun release() {
