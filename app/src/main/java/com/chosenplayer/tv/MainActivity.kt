@@ -25,7 +25,7 @@ class MainActivity : ComponentActivity() {
         // Fix #7: Prevent Android TV screensaver/sleep at all times while Chosen Player is active
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        vm.onRequestPip = { enterPipIfSupported() }
+        viewModel.onRequestPip = { enterPipIfSupported() }
         setContent {
             val state by viewModel.ui.collectAsState()
             val layoutDir = if (state.language == "he") LayoutDirection.Rtl else LayoutDirection.Ltr
@@ -50,8 +50,21 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun enterPipIfSupported() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching {
+                val params = PictureInPictureParams.Builder()
+                    .setAspectRatio(Rational(16, 9))
+                    .build()
+                enterPictureInPictureMode(params)
+            }
+        }
+    }
+
     override fun onStop() {
         super.onStop()
-        viewModel.player.exoPlayer.pause()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N || !isInPictureInPictureMode) {
+            viewModel.player.exoPlayer.pause()
+        }
     }
 }
