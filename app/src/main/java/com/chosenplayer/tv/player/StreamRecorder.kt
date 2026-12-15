@@ -32,7 +32,18 @@ class StreamRecorder(
     private val context: Context,
     private val scope: CoroutineScope
 ) {
-    val recordingsDir: File by lazy {
+    @Volatile var customDirPath: String = ""
+
+    val recordingsDir: File
+        get() {
+            if (customDirPath.isNotBlank()) {
+                val c = File(customDirPath)
+                if (c.exists() || c.mkdirs()) return c
+            }
+            return defaultRecordingsDir
+        }
+
+    private val defaultRecordingsDir: File by lazy {
         val base = context.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: context.filesDir
         File(base, "ChosenRecordings").apply { mkdirs() }
     }

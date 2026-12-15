@@ -233,6 +233,18 @@ fun FullscreenControlsOverlay(
     var showVodOsd by remember { mutableStateOf(false) }
     var vodOsdNonce by remember { mutableIntStateOf(0) }
     var showTracksDialog by remember { mutableStateOf(false) }
+    var dialDigits by remember { mutableStateOf("") }
+
+    LaunchedEffect(dialDigits) {
+        if (dialDigits.isNotEmpty()) {
+            delay(1500)
+            val num = dialDigits.toIntOrNull()
+            dialDigits = ""
+            if (num != null && num > 0) {
+                vm.jumpToChannelNumber(num)
+            }
+        }
+    }
     var drawerMode by remember { mutableStateOf(FullscreenDrawerMode.NONE) }
 
     val rootFocus = remember { FocusRequester() }
@@ -362,8 +374,16 @@ fun FullscreenControlsOverlay(
                                     true
                                 }
                                 FullscreenDrawerMode.NONE -> {
-                                    if (!vm.switchToPreviousChannel()) {
-                                        showInfoBanner = true; infoBannerNonce++
+                                    when (appState.appSettings.remoteRightAction) {
+                                        "epg_info" -> {
+                                            showInfoBanner = true; infoBannerNonce++
+                                        }
+                                        "pip" -> vm.requestPipMode()
+                                        else -> {
+                                            if (!vm.switchToPreviousChannel()) {
+                                                showInfoBanner = true; infoBannerNonce++
+                                            }
+                                        }
                                     }
                                     true
                                 }
@@ -380,6 +400,13 @@ fun FullscreenControlsOverlay(
                             if (drawerMode == FullscreenDrawerMode.NONE) {
                                 onZapChannel(-1)
                                 showInfoBanner = true; infoBannerNonce++
+                                true
+                            } else false
+                        }
+                        in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> {
+                            if (drawerMode == FullscreenDrawerMode.NONE) {
+                                val d = (ev.nativeKeyEvent.keyCode - KeyEvent.KEYCODE_0).toString()
+                                if (dialDigits.length < 4) dialDigits += d
                                 true
                             } else false
                         }
@@ -976,12 +1003,37 @@ fun FullscreenControlsOverlay(
                         onClick = { showTracksDialog = true }
                     )
                     TvActionButton(
+                        text = Loc.t("PiP", lang),
+                        icon = Icons.Default.PictureInPictureAlt,
+                        accentColor = NavySurface,
+                        onClick = { vm.requestPipMode() }
+                    )
+                    TvActionButton(
                         text = Loc.t("External Player", lang),
                         icon = Icons.Default.OpenInNew,
                         accentColor = NavySurface,
                         onClick = { vm.openCurrentInExternalPlayer() }
                     )
                 }
+            }
+        }
+
+        if (dialDigits.isNotEmpty()) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(28.dp)
+                    .background(NavyDeep.copy(alpha = 0.92f), RoundedCornerShape(14.dp))
+                    .border(2.dp, RoyalGold, RoundedCornerShape(14.dp))
+                    .padding(horizontal = 24.dp, vertical = 12.dp)
+            ) {
+                Text(
+                    text = dialDigits,
+                    color = RoyalGoldLight,
+                    fontSize = 34.sp,
+                    fontWeight = FontWeight.Black,
+                    letterSpacing = 3.sp
+                )
             }
         }
 

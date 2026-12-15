@@ -197,6 +197,7 @@ class ChosenExoPlayer(private val context: Context) {
 
     var currentUrl: String = ""
         private set
+    var onLiveHttpErrorFallback: ((Int?) -> Boolean)? = null
     private var currentHeaders: Map<String, String> = emptyMap()
     private var currentSubtitleFile: File? = null
     private var currentSubtitleLang: String = "he"
@@ -273,6 +274,11 @@ class ChosenExoPlayer(private val context: Context) {
                 if (currentUrl.startsWith("http", ignoreCase = true) && tryNextFallbackProfile(httpCode)) {
                     return
                 }
+                if (_state.value.isLive && httpCode in listOf(401, 403, 405, 404)) {
+                    if (onLiveHttpErrorFallback?.invoke(httpCode) == true) {
+                        return
+                    }
+                }
                 val causeMsg = error.cause?.message?.take(120)
                 val detail = listOfNotNull(error.errorCodeName, causeMsg).joinToString(": ")
                 _state.value = _state.value.copy(
@@ -304,9 +310,9 @@ class ChosenExoPlayer(private val context: Context) {
             androidx.media3.common.TrackSelectionParameters.AudioOffloadPreferences.DEFAULT
         }
         val builder = trackSelector.buildUponParameters()
-builder.setTunnelingEnabled(settings.enableTunneling)
-builder.setAudioOffloadPreferences(offloadPrefs)
-trackSelector.parameters = builder.build()
+        builder.setTunnelingEnabled(settings.enableTunneling)
+        builder.setAudioOffloadPreferences(offloadPrefs)
+        trackSelector.parameters = builder.build()
     }
 
     private fun extractHttpResponseCode(error: PlaybackException): Int? {
@@ -377,6 +383,13 @@ trackSelector.parameters = builder.build()
     }
 
     private fun swapLiveExtension(url: String): String? {
+        // Handle both query-parameter Stalker URLs (?extension=ts <-> ?extension=m3u8) AND path extensions (.ts <-> .m3u8)
+        if (url.contains("extension=ts", ignoreCase = true)) {
+            return url.replace(Regex("extension=ts", RegexOption.IGNORE_CASE), "extension=m3u8")
+        }
+        if (url.contains("extension=m3u8", ignoreCase = true)) {
+            return url.replace(Regex("extension=m3u8", RegexOption.IGNORE_CASE), "extension=ts")
+        }
         val qIdx = url.indexOf('?')
         val base = if (qIdx >= 0) url.substring(0, qIdx) else url
         val query = if (qIdx >= 0) url.substring(qIdx) else ""

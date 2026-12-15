@@ -1,6 +1,9 @@
 package com.chosenplayer.tv
 
+import android.app.PictureInPictureParams
+import android.os.Build
 import android.os.Bundle
+import android.util.Rational
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -22,6 +25,7 @@ class MainActivity : ComponentActivity() {
         // Fix #7: Prevent Android TV screensaver/sleep at all times while Chosen Player is active
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
+        vm.onRequestPip = { enterPipIfSupported() }
         setContent {
             val state by viewModel.ui.collectAsState()
             val layoutDir = if (state.language == "he") LayoutDirection.Rtl else LayoutDirection.Ltr

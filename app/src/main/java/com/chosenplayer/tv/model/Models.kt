@@ -260,7 +260,38 @@ data class AppSettings(
     val parentalLockSettings: Boolean = false,
     val lockedCategories: Set<String> = emptySet(),
     // v2.0 Recent channel history
-    val recentChannelKeys: List<String> = emptyList()
+    val recentChannelKeys: List<String> = emptyList(),
+    // v2.1 System, PVR, Remote Mapping & Custom XMLTV
+    val autoStartOnBoot: Boolean = false,
+    val recordingFolderPath: String = "",
+    val remoteRightAction: String = "previous_channel", // previous_channel, epg_info, pip
+    val remoteLeftAction: String = "channel_drawer",    // channel_drawer, previous_channel
+    val customXmltvUrls: List<String> = emptyList()
+)
+
+@Serializable
+data class ScheduledRecording(
+    val id: String = UUID.randomUUID().toString().replace("-", ""),
+    val serverId: String = "",
+    val channelId: String = "",
+    val channelKey: String = "",
+    val channelName: String = "",
+    val programTitle: String = "",
+    val startUtcMs: Long = 0L,
+    val endUtcMs: Long = 0L,
+    val started: Boolean = false
+)
+
+@Serializable
+data class ProgramReminder(
+    val id: String = UUID.randomUUID().toString().replace("-", ""),
+    val serverId: String = "",
+    val channelId: String = "",
+    val channelKey: String = "",
+    val channelName: String = "",
+    val programTitle: String = "",
+    val startUtcMs: Long = 0L,
+    val triggered: Boolean = false
 )
 
 @Serializable

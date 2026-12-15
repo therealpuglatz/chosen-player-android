@@ -131,6 +131,7 @@ fun ChosenPlayerAppRoot(
                                 channelListState = liveChannelListState,
                                 onPreviewBoundsChanged = { previewBounds = it }
                             )
+                            MainSection.EPG_GRID -> EpgGridWorkspace(vm = vm, state = state)
                             MainSection.LIVE_SPORTS -> LiveSportsWorkspace(vm = vm, state = state)
                             MainSection.VOD -> VodWorkspace(vm = vm, state = state)
                             MainSection.SERIES -> SeriesWorkspace(vm = vm, state = state)
@@ -323,6 +324,7 @@ fun ChosenPlayerAppRoot(
                 vm.closeChannelContextMenu()
             },
             onOpenExternal = { vm.openChannelInExternalPlayer(ctxChannel) },
+            onAssignEpg = { vm.openAssignEpgDialog(ctxChannel) },
             onHideChannel = { vm.toggleHideChannel(ctxChannel) },
             onToggleCustomGroup = { gId -> vm.toggleChannelInCustomGroup(gId, ctxChannel) },
             onDismiss = { vm.closeChannelContextMenu() }
@@ -349,6 +351,29 @@ fun ChosenPlayerAppRoot(
             lang = lang,
             onSelect = { vm.loadSubtitle(it) },
             onDismiss = { vm.closeSubtitlesDialog() }
+        )
+    }
+
+    val assignCh = state.assignEpgChannel
+    if (assignCh != null) {
+        AssignEpgDialog(
+            channel = assignCh,
+            searchResults = { q -> vm.epgEngine.searchIndexedChannels(q) },
+            lang = lang,
+            onAssign = { xmlId, off -> vm.assignManualEpg(assignCh, xmlId, off) },
+            onDismiss = { vm.closeAssignEpgDialog() }
+        )
+    }
+
+    val epgAct = state.epgGridProgramAction
+    if (epgAct != null) {
+        EpgProgramActionDialog(
+            channel = epgAct.first,
+            program = epgAct.second,
+            lang = lang,
+            onSetReminder = { vm.addProgramReminder(epgAct.first, epgAct.second) },
+            onScheduleRecording = { vm.scheduleRecording(epgAct.first, epgAct.second) },
+            onDismiss = { vm.closeEpgProgramAction() }
         )
     }
 
@@ -434,6 +459,12 @@ private fun NavigationSidebar(
             icon = Icons.Default.LiveTv,
             selected = state.section == MainSection.LIVE_TV,
             onClick = { onSelectSection(MainSection.LIVE_TV) }
+        )
+        TvNavRailButton(
+            label = Loc.t("EPG Guide", lang),
+            icon = Icons.Default.CalendarMonth,
+            selected = state.section == MainSection.EPG_GRID,
+            onClick = { onSelectSection(MainSection.EPG_GRID) }
         )
         TvNavRailButton(
             label = Loc.t("Live Sports", lang),
@@ -1395,6 +1426,154 @@ private fun LiveTvWorkspace(
                                                 lineHeight = 18.sp
                                             )
                                         }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ==================== 1B. FULL HORIZONTAL EPG GRID WORKSPACE (v2.1) ====================
+
+@Composable
+private fun EpgGridWorkspace(vm: AppViewModel, state: AppUiState) {
+    val lang = state.language
+    val connectedServers = state.servers.filter { it.connected }
+    val activeServer = connectedServers.firstOrNull { it.profile.id == state.activeServerId } ?: connectedServers.firstOrNull()
+    if (activeServer == null) {
+        EmptyStatePrompt(Loc.t("Connect a server first", lang), Loc.t("Servers", lang)) { vm.setSection(MainSection.SERVERS) }
+        return
+    }
+
+    val channels = remember(state.activeServerId, state.selectedCategoryId, activeServer.liveChannels) {
+        vm.getDisplayedLiveChannels().take(120)
+    }
+    val timeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
+    val dateFmt = remember { SimpleDateFormat("dd/MM HH:mm", Locale.getDefault()) }
+    val windowStartMs = System.currentTimeMillis() + state.epgGridOffsetHours * 3_600_000L
+    val windowEndMs = windowStartMs + 6L * 3_600_000L
+
+    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        // Timeline navigation header (-2h / Now / +2h)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(NavyPanel, RoundedCornerShape(12.dp))
+                .border(1.dp, NavyBorder, RoundedCornerShape(12.dp))
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = "${Loc.t("EPG Guide", lang)}  ·  ${dateFmt.format(Date(windowStartMs))} – ${timeFmt.format(Date(windowEndMs))}",
+                color = RoyalGoldLight,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.ExtraBold
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TvActionButton(text = "-2h", accentColor = NavySurface, onClick = { vm.shiftEpgGridHours(-2) })
+                TvActionButton(
+                    text = Loc.t("Now", lang),
+                    accentColor = if (state.epgGridOffsetHours == 0) RoyalGold else NavySurface,
+                    contentColor = if (state.epgGridOffsetHours == 0) NavyDeep else Color.White,
+                    onClick = { vm.resetEpgGridNow() }
+                )
+                TvActionButton(text = "+2h", accentColor = NavySurface, onClick = { vm.shiftEpgGridHours(+2) })
+            }
+        }
+
+        // Horizontal EPG Grid rows (Channel on left x Programs horizontally on right)
+        LazyColumn(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            itemsIndexed(channels, key = { idx, ch -> "grid_${idx}_${ch.uniqueKey}" }) { _, ch ->
+                val epg = remember(ch.uniqueKey, state.epgRevision) {
+                    vm.epgEngine.resolve(activeServer.profile.epgOffsetMinutes, ch)
+                }
+                val effOffsetMs = epg.effectiveOffset(activeServer.profile.epgOffsetMinutes) * 60_000L
+                val nowCheck = System.currentTimeMillis() - effOffsetMs
+                val visibleProgs = remember(epg, state.epgGridOffsetHours) {
+                    epg.programs.filter { p ->
+                        p.endUtcMs > (windowStartMs - effOffsetMs) && p.startUtcMs < (windowEndMs - effOffsetMs)
+                    }.take(8)
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(NavyPanel, RoundedCornerShape(10.dp))
+                        .border(1.dp, NavyBorder.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
+                        .padding(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    // Channel cell
+                    TvFocusCard(
+                        onClick = { vm.playChannel(ch, goFullscreen = true) },
+                        onLongClick = { vm.openChannelContextMenu(ch) },
+                        modifier = Modifier.width(175.dp)
+                    ) {
+                        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                            Text(ch.name, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(if (ch.hasArchive) "↺ Catchup" else ch.categoryName, color = if (ch.hasArchive) TurqBright else TextMuted, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+
+                    // Horizontal program blocks
+                    if (visibleProgs.isEmpty()) {
+                        Text(
+                            text = Loc.t("No guide data", lang),
+                            color = TextMuted,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(horizontal = 12.dp)
+                        )
+                    } else {
+                        LazyRow(
+                            modifier = Modifier.weight(1f),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            itemsIndexed(visibleProgs, key = { pIdx, p -> "gp_${pIdx}_${p.startUtcMs}" }) { _, prog ->
+                                val isLive = prog.isLiveAt(nowCheck)
+                                val isPast = prog.endUtcMs <= nowCheck
+                                val isFuture = prog.startUtcMs > nowCheck
+                                TvFocusCard(
+                                    onClick = {
+                                        when {
+                                            isLive -> vm.playChannel(ch, goFullscreen = true)
+                                            isPast && ch.hasArchive -> vm.playCatchupProgram(ch, prog)
+                                            isFuture -> vm.openEpgProgramAction(ch, prog)
+                                            else -> vm.playChannel(ch, goFullscreen = true)
+                                        }
+                                    },
+                                    selected = isLive,
+                                    modifier = Modifier.width(210.dp)
+                                ) {
+                                    Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        val tag = when {
+                                            isLive -> "● LIVE"
+                                            isPast && ch.hasArchive -> "↺"
+                                            isFuture -> "🕒"
+                                            else -> ""
+                                        }
+                                        Text(
+                                            text = "$tag ${timeFmt.format(Date(prog.startUtcMs))}–${timeFmt.format(Date(prog.endUtcMs))}",
+                                            color = if (isLive) RoyalGoldLight else TurqBright,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.ExtraBold
+                                        )
+                                        Text(
+                                            text = prog.title,
+                                            color = Color.White,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
                                     }
                                 }
                             }
@@ -2368,6 +2547,27 @@ private fun RecordingsWorkspace(
             }
         }
 
+        val schedList = vm.ui.collectAsState().value.scheduledRecordings
+        val remList = vm.ui.collectAsState().value.reminders
+        if (schedList.isNotEmpty() || remList.isNotEmpty()) {
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                itemsIndexed(schedList, key = { idx, s -> "sch_${idx}_${s.id}" }) { _, s ->
+                    TvActionButton(
+                        text = "⏺ ${s.programTitle.take(18)} (${dateFmt.format(Date(s.startUtcMs))}) ✕",
+                        accentColor = DangerRed.copy(alpha = 0.75f),
+                        onClick = { vm.cancelScheduledRecording(s.id) }
+                    )
+                }
+                itemsIndexed(remList, key = { idx, r -> "rem_${idx}_${r.id}" }) { _, r ->
+                    TvActionButton(
+                        text = "🔔 ${r.programTitle.take(18)} (${dateFmt.format(Date(r.startUtcMs))}) ✕",
+                        accentColor = TurqAccent,
+                        onClick = { vm.cancelReminder(r.id) }
+                    )
+                }
+            }
+        }
+
         if (files.isEmpty()) {
             EmptyStatePrompt(Loc.t("No recordings yet", lang), Loc.t("Live TV", lang)) {
                 vm.setSection(MainSection.LIVE_TV)
@@ -2710,14 +2910,96 @@ private fun SettingsWorkspace(vm: AppViewModel, state: AppUiState) {
             }
         }
 
+        // System, Boot, Remote Mapping & Recording Folder Card (v2.1)
+        SettingsCard(title = Loc.t("Remote Control Mapping", lang)) {
+            val s = state.appSettings
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                TvActionButton(
+                    text = (if (s.autoStartOnBoot) "✓ " else "") + Loc.t("Auto-start on Boot", lang),
+                    accentColor = if (s.autoStartOnBoot) TurqAccent else NavySurface,
+                    onClick = { vm.updatePlayerSettings { it.copy(autoStartOnBoot = !it.autoStartOnBoot) } }
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("${Loc.t("Right Button (Fullscreen)", lang)}:", color = TextSecondary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                listOf(
+                    "previous_channel" to Loc.t("Previous Channel", lang),
+                    "epg_info" to Loc.t("EPG Info Banner", lang),
+                    "pip" to Loc.t("PiP", lang)
+                ).forEach { (id, lbl) ->
+                    TvActionButton(
+                        text = lbl,
+                        accentColor = if (s.remoteRightAction == id) RoyalGold else NavySurface,
+                        contentColor = if (s.remoteRightAction == id) NavyDeep else Color.White,
+                        onClick = { vm.updatePlayerSettings { it.copy(remoteRightAction = id) } }
+                    )
+                }
+            }
+            var recPathInput by remember(s.recordingFolderPath) { mutableStateOf(s.recordingFolderPath) }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = recPathInput,
+                    onValueChange = { recPathInput = it },
+                    placeholder = { Text(Loc.t("Default Storage", lang) + " (/storage/...)", color = TextMuted, fontSize = 12.sp) },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = RoyalGold,
+                        unfocusedBorderColor = NavyBorder,
+                        focusedTextColor = Color.White,
+                        unfocusedTextColor = TextPrimary
+                    ),
+                    modifier = Modifier.weight(1f).height(50.dp)
+                )
+                TvActionButton(
+                    text = Loc.t("Save", lang),
+                    accentColor = TurqAccent,
+                    onClick = { vm.setRecordingFolderPath(recPathInput) }
+                )
+            }
+        }
+
         SettingsCard(title = Loc.t("EPG Sync", lang)) {
             Text(state.epgStatus, color = TurqBright, fontSize = 13.sp)
-            TvActionButton(
-                text = Loc.t("Sync EPG Now", lang),
-                icon = Icons.Default.Sync,
-                accentColor = TurqAccent,
-                onClick = { vm.syncEpg(force = true) }
-            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                TvActionButton(
+                    text = Loc.t("Sync EPG Now", lang),
+                    icon = Icons.Default.Sync,
+                    accentColor = TurqAccent,
+                    onClick = { vm.syncEpg(force = true) }
+                )
+                val activeSrv = state.servers.firstOrNull { it.profile.id == state.activeServerId }
+                if (activeSrv != null) {
+                    Text("${Loc.t("EPG Offset", lang)}: ${activeSrv.profile.epgOffsetMinutes}m", color = TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    TvActionButton(text = "-30m", accentColor = NavySurface, onClick = { vm.adjustServerEpgOffset(activeSrv.profile.id, -30) })
+                    TvActionButton(text = "+30m", accentColor = NavySurface, onClick = { vm.adjustServerEpgOffset(activeSrv.profile.id, +30) })
+                }
+            }
+            var customXmlUrl by remember { mutableStateOf("") }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = customXmlUrl,
+                    onValueChange = { customXmlUrl = it },
+                    placeholder = { Text(Loc.t("Add Custom XMLTV URL", lang), color = TextMuted, fontSize = 12.sp) },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = RoyalGold,
+                        unfocusedBorderColor = NavyBorder,
+                        focusedTextColor = Color.White,
+                        unfocusedTextColor = TextPrimary
+                    ),
+                    modifier = Modifier.weight(1f).height(50.dp)
+                )
+                TvActionButton(
+                    text = Loc.t("Add", lang),
+                    accentColor = RoyalGold,
+                    contentColor = NavyDeep,
+                    enabled = customXmlUrl.trim().startsWith("http", ignoreCase = true),
+                    onClick = {
+                        vm.addCustomXmltvUrl(customXmlUrl)
+                        customXmlUrl = ""
+                    }
+                )
+            }
         }
 
         SettingsCard(title = "${Loc.t("Check for Updates", lang)} · v${BuildConfig.VERSION_NAME}") {

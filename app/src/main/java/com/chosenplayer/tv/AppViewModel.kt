@@ -28,6 +28,7 @@ import java.util.Locale
 enum class MainSection {
     SEARCH,
     LIVE_TV,
+    EPG_GRID,
     LIVE_SPORTS,
     VOD,
     SERIES,
@@ -72,6 +73,12 @@ data class AppUiState(
     val sleepTimerEndMs: Long = 0L,
     val sleepTimerRemainingMin: Int = 0,
     val backupMessage: String = "",
+    // v2.1 EPG Grid, Manual Assign EPG, Scheduled Recordings & Reminders
+    val assignEpgChannel: ChannelItem? = null,
+    val scheduledRecordings: List<ScheduledRecording> = emptyList(),
+    val reminders: List<ProgramReminder> = emptyList(),
+    val epgGridOffsetHours: Int = 0,
+    val epgGridProgramAction: Pair<ChannelItem, EpgProgram>? = null,
     val section: MainSection = MainSection.LIVE_TV,
     val language: String = "en",
     val statusBanner: String = "",
@@ -168,6 +175,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var imdbJob: Job? = null
     private var focusEpgJob: Job? = null
     private var seriesLoadJob: Job? = null
+    var onRequestPip: (() -> Unit)? = null
+    private var live405RetriedKey: String = ""
     private var playbackJob: Job? = null
     private var vodSuggestJob: Job? = null
     private var seriesSuggestJob: Job? = null
@@ -189,14 +198,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
         applyAppThemePreset(settings.themeId)
         player.applySettings(settings)
+        recorder.customDirPath = settings.recordingFolderPath
+        settings.customXmltvUrls.forEach { epgEngine.addCustomXmltvUrl(it) }
+
+        player.onLiveHttpErrorFallback = { httpCode ->
+            handleLiveHttpErrorFallback(httpCode)
+        }
         val loadedGroups = storage.loadCustomGroups()
         val loadedHiddenCats = storage.loadHiddenCategories()
         val loadedHiddenChs = storage.loadHiddenChannels()
         val loadedProgress = storage.loadWatchProgress()
         val loadedWatched = storage.loadWatchedEpisodes()
         val loadedWatchlist = storage.loadWatchlist()
+        val loadedSched = storage.loadScheduledRecordings()
+        val loadedRem = storage.loadReminders()
 
         _ui.value = _ui.value.copy(
+            scheduledRecordings = loadedSched,
+            reminders = loadedRem,
             appSettings = settings,
             themeId = settings.themeId,
             language = settings.language,
@@ -226,6 +245,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 tick++
                 if (tick % 8 == 0) {
                     saveActiveVodProgressIfNeeded()
+                }
+                if (tick % 10 == 0) {
+                    checkRemindersAndScheduledRecordings()
                 }
                 val endMs = _ui.value.sleepTimerEndMs
                 if (endMs > 0L) {
@@ -880,6 +902,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun playChannel(channel: ChannelItem, goFullscreen: Boolean = true) {
         val prov = providers[channel.serverId] ?: return
+        live405RetriedKey = ""
         val prevKey = _ui.value.previewingChannelKey?.takeIf { it != channel.uniqueKey }
             ?: _ui.value.previousChannelKey
         val nextRecent = (listOf(channel.uniqueKey) + _ui.value.recentChannelKeys.filterNot { it == channel.uniqueKey }).take(25)
@@ -2071,6 +2094,211 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
             } catch (e: Throwable) {
                 _ui.value = _ui.value.copy(backupMessage = "Restore error: ${e.message}")
+            }
+        }
+    }
+
+
+    // ==================== v2.1 LIVE TV HTTP 405 AUTOMATIC FALLBACK ====================
+
+    private fun handleLiveHttpErrorFallback(httpCode: Int?): Boolean {
+        val ch = _ui.value.selectedChannel ?: return false
+        if (live405RetriedKey == ch.uniqueKey) return false
+        live405RetriedKey = ch.uniqueKey
+        val prov = providers[ch.serverId] ?: return false
+        val failedUrl = player.currentUrl
+        val srv = _ui.value.servers.firstOrNull { it.profile.id == ch.serverId }
+
+        viewModelScope.launch {
+            try {
+                val alt: Pair<String, Map<String, String>>? = if (prov is StalkerProvider) {
+                    prov.resolveLiveFallbackAfter405(ch, failedUrl)
+                } else {
+                    runCatching { prov.resolveLiveUrl(ch) }.getOrNull()
+                }
+                if (alt != null && alt.first.isNotBlank()) {
+                    _ui.value = _ui.value.copy(statusBanner = "${ch.name}: HTTP $httpCode fallback...")
+                    player.playStream(
+                        url = alt.first,
+                        headers = alt.second,
+                        title = ch.name,
+                        subtitle = ch.categoryName,
+                        isLive = true,
+                        customUserAgent = srv?.profile?.customUserAgent ?: ""
+                    )
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        return true
+    }
+
+    // ==================== v2.1 PiP, DIRECT CHANNEL NUMBER DIAL & REMOTE MAPPING ====================
+
+    fun requestPipMode() {
+        onRequestPip?.invoke()
+    }
+
+    fun jumpToChannelNumber(oneBasedNumber: Int): Boolean {
+        val list = if (activeLiveList.isNotEmpty()) activeLiveList else getDisplayedLiveChannels()
+        if (list.isEmpty()) return false
+        val idx = (oneBasedNumber - 1).coerceIn(0, list.lastIndex)
+        playChannel(list[idx], goFullscreen = true)
+        return true
+    }
+
+    // ==================== v2.1 EPG GRID, MANUAL ASSIGN EPG, OFFSET & CUSTOM XMLTV ====================
+
+    fun shiftEpgGridHours(delta: Int) {
+        val next = (_ui.value.epgGridOffsetHours + delta).coerceIn(-24, 48)
+        _ui.value = _ui.value.copy(epgGridOffsetHours = next)
+    }
+
+    fun resetEpgGridNow() {
+        _ui.value = _ui.value.copy(epgGridOffsetHours = 0)
+    }
+
+    fun openEpgProgramAction(channel: ChannelItem, program: EpgProgram) {
+        _ui.value = _ui.value.copy(epgGridProgramAction = channel to program)
+    }
+
+    fun closeEpgProgramAction() {
+        _ui.value = _ui.value.copy(epgGridProgramAction = null)
+    }
+
+    fun openAssignEpgDialog(channel: ChannelItem) {
+        _ui.value = _ui.value.copy(contextMenuChannel = null, assignEpgChannel = channel)
+    }
+
+    fun closeAssignEpgDialog() {
+        _ui.value = _ui.value.copy(assignEpgChannel = null)
+    }
+
+    fun assignManualEpg(channel: ChannelItem, xmltvId: String, offsetMinutes: Int) {
+        epgEngine.setManualOverride(channel.uniqueKey, xmltvId, offsetMinutes)
+        _ui.value = _ui.value.copy(
+            assignEpgChannel = null,
+            epgRevision = _ui.value.epgRevision + 1,
+            statusBanner = "EPG updated for ${channel.name}"
+        )
+    }
+
+    fun adjustServerEpgOffset(serverId: String, deltaMinutes: Int) {
+        val cur = storage.loadServers()
+        val updated = cur.map { s ->
+            if (s.id == serverId) s.copy(epgOffsetMinutes = (s.epgOffsetMinutes + deltaMinutes).coerceIn(-720, 720))
+            else s
+        }
+        storage.saveServers(updated)
+        updateServerState(serverId) { st ->
+            st.copy(profile = updated.first { it.id == serverId })
+        }
+        _ui.value = _ui.value.copy(epgRevision = _ui.value.epgRevision + 1)
+    }
+
+    fun addCustomXmltvUrl(url: String) {
+        val clean = url.trim()
+        if (!clean.startsWith("http", ignoreCase = true)) return
+        epgEngine.addCustomXmltvUrl(clean)
+        updatePlayerSettings { s ->
+            if (clean in s.customXmltvUrls) s else s.copy(customXmltvUrls = s.customXmltvUrls + clean)
+        }
+        syncEpg(force = true)
+    }
+
+    // ==================== v2.1 SCHEDULED RECORDINGS, REMINDERS & RECORDING FOLDER ====================
+
+    fun setRecordingFolderPath(path: String) {
+        recorder.customDirPath = path.trim()
+        updatePlayerSettings { it.copy(recordingFolderPath = path.trim()) }
+        recorder.refreshFiles()
+    }
+
+    fun scheduleRecording(channel: ChannelItem, program: EpgProgram) {
+        val item = ScheduledRecording(
+            serverId = channel.serverId,
+            channelId = channel.id,
+            channelKey = channel.uniqueKey,
+            channelName = channel.name,
+            programTitle = program.title,
+            startUtcMs = program.startUtcMs,
+            endUtcMs = program.endUtcMs
+        )
+        val next = (_ui.value.scheduledRecordings + item).sortedBy { it.startUtcMs }
+        storage.saveScheduledRecordings(next)
+        _ui.value = _ui.value.copy(
+            scheduledRecordings = next,
+            epgGridProgramAction = null,
+            statusBanner = "Scheduled: ${program.title}"
+        )
+    }
+
+    fun cancelScheduledRecording(id: String) {
+        val next = _ui.value.scheduledRecordings.filterNot { it.id == id }
+        storage.saveScheduledRecordings(next)
+        _ui.value = _ui.value.copy(scheduledRecordings = next)
+    }
+
+    fun addProgramReminder(channel: ChannelItem, program: EpgProgram) {
+        val item = ProgramReminder(
+            serverId = channel.serverId,
+            channelId = channel.id,
+            channelKey = channel.uniqueKey,
+            channelName = channel.name,
+            programTitle = program.title,
+            startUtcMs = program.startUtcMs
+        )
+        val next = (_ui.value.reminders + item).sortedBy { it.startUtcMs }
+        storage.saveReminders(next)
+        _ui.value = _ui.value.copy(
+            reminders = next,
+            epgGridProgramAction = null,
+            statusBanner = "Reminder set: ${program.title}"
+        )
+    }
+
+    fun cancelReminder(id: String) {
+        val next = _ui.value.reminders.filterNot { it.id == id }
+        storage.saveReminders(next)
+        _ui.value = _ui.value.copy(reminders = next)
+    }
+
+    private fun checkRemindersAndScheduledRecordings() {
+        val now = System.currentTimeMillis()
+        val allChs = _ui.value.servers.filter { it.connected }.flatMap { it.liveChannels }.associateBy { it.uniqueKey }
+
+        // 1. Check due reminders
+        val dueRem = _ui.value.reminders.firstOrNull { !it.triggered && it.startUtcMs <= now && (now - it.startUtcMs) < 10 * 60_000L }
+        if (dueRem != null) {
+            val nextRem = _ui.value.reminders.map { if (it.id == dueRem.id) it.copy(triggered = true) else it }
+            storage.saveReminders(nextRem)
+            _ui.value = _ui.value.copy(reminders = nextRem, statusBanner = "🔔 ${dueRem.programTitle} (${dueRem.channelName})")
+            allChs[dueRem.channelKey]?.let { ch ->
+                playChannel(ch, goFullscreen = true)
+            }
+        }
+
+        // 2. Check due scheduled recordings
+        val dueRec = _ui.value.scheduledRecordings.firstOrNull { !it.started && it.startUtcMs <= now && it.endUtcMs > now }
+        if (dueRec != null && !recorder.active.value.isRecording) {
+            val ch = allChs[dueRec.channelKey]
+            if (ch != null) {
+                val nextSched = _ui.value.scheduledRecordings.map { if (it.id == dueRec.id) it.copy(started = true) else it }
+                storage.saveScheduledRecordings(nextSched)
+                _ui.value = _ui.value.copy(scheduledRecordings = nextSched)
+                toggleRecordChannel(ch)
+            }
+        }
+
+        // 3. Auto-stop finished scheduled recording
+        val activeRec = recorder.active.value
+        if (activeRec.isRecording) {
+            val finished = _ui.value.scheduledRecordings.firstOrNull {
+                it.started && it.channelKey == activeRec.channelKey && it.endUtcMs <= now
+            }
+            if (finished != null) {
+                stopRecording()
+                cancelScheduledRecording(finished.id)
             }
         }
     }

@@ -1076,6 +1076,20 @@ class StalkerProvider(
         return url to buildStreamHeaders()
     }
 
+    // Fallback for Stalker /c/ portals where create_link returns HTTP 405 — try direct cmd URL or refreshed token!
+    suspend fun resolveLiveFallbackAfter405(channel: ChannelItem, failedUrl: String): Pair<String, Map<String, String>>? {
+        val direct = extractHttpUrl(channel.cmd)
+        if (direct.isNotEmpty() && direct != failedUrl) {
+            return direct to buildStreamHeaders()
+        }
+        refreshSession()
+        val fresh = runCatching { tryCreateLink("itv", channel.cmd) }.getOrDefault("")
+        if (fresh.isNotEmpty() && fresh != failedUrl) {
+            return fresh to buildStreamHeaders()
+        }
+        return null
+    }
+
     private fun tryDecodeBase64CmdUrl(rawCmd: String): String {
         val s = rawCmd.trim()
         if (s.length < 12 || s.contains("://") || s.contains('/')) return ""

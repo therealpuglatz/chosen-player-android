@@ -62,6 +62,12 @@ class AppStorage(private val context: Context) {
     fun loadWatchlist(): List<WatchlistEntry> = readOrDefault("watchlist.json", emptyList())
     fun saveWatchlist(list: List<WatchlistEntry>) = write("watchlist.json", list)
 
+    fun loadScheduledRecordings(): List<ScheduledRecording> = readOrDefault("scheduled-recordings.json", emptyList())
+    fun saveScheduledRecordings(list: List<ScheduledRecording>) = write("scheduled-recordings.json", list)
+
+    fun loadReminders(): List<ProgramReminder> = readOrDefault("reminders.json", emptyList())
+    fun saveReminders(list: List<ProgramReminder>) = write("reminders.json", list)
+
     fun exportBackup(bundle: BackupBundle): File {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val encoded = json.encodeToString(bundle)

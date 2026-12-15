@@ -460,6 +460,44 @@ class EpgEngine(private val storage: AppStorage) {
         return hits
     }
 
+
+    fun searchIndexedChannels(query: String, limit: Int = 40): List<Pair<String, String>> {
+        val q = query.trim().lowercase(Locale.ROOT)
+        val out = ArrayList<Pair<String, String>>()
+        val seen = HashSet<String>()
+        for (srcMap in loadedSources.values) {
+            for (entry in srcMap.values) {
+                val id = entry.channelId
+                val name = entry.displayNames.firstOrNull() ?: id
+                if (q.isEmpty() || name.lowercase(Locale.ROOT).contains(q) || id.lowercase(Locale.ROOT).contains(q)) {
+                    if (seen.add(id)) {
+                        out.add(id to "$name (${entry.sourceName})")
+                        if (out.size >= limit) return out
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    fun setManualOverride(channelKey: String, xmltvId: String, offsetMinutes: Int) {
+        if (xmltvId.isBlank() && offsetMinutes == 0) {
+            overrides.remove(channelKey)
+        } else {
+            overrides[channelKey] = EpgOverride(xmltvChannelId = xmltvId.trim(), offsetMinutes = offsetMinutes)
+        }
+        storage.saveEpgOverrides(overrides.toMap())
+        matchCache.remove(channelKey)
+    }
+
+    fun addCustomXmltvUrl(url: String) {
+        val clean = url.trim()
+        if (!clean.startsWith("http", ignoreCase = true)) return
+        if (sources.none { it.Url.equals(clean, ignoreCase = true) }) {
+            sources.add(0, EpgSourceConfig(Name = "Custom XMLTV", Url = clean, CountryCode = "ALL", Priority = 1, Enabled = true))
+        }
+    }
+
     private fun pickBest(list: List<XmltvChannelEntry>?, country: String): XmltvChannelEntry? {
         if (list.isNullOrEmpty()) return null
         if (country.isNotEmpty()) {

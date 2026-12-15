@@ -63,6 +63,7 @@ fun ChannelActionsDialog(
     onToggleRecord: () -> Unit,
     onToggleFavorite: () -> Unit,
     onOpenExternal: () -> Unit,
+    onAssignEpg: () -> Unit,
     onHideChannel: () -> Unit,
     onToggleCustomGroup: (String) -> Unit,
     onDismiss: () -> Unit
@@ -219,6 +220,20 @@ fun ChannelActionsDialog(
                         fontWeight = FontWeight.Bold,
                         fontSize = 15.sp
                     )
+                }
+            }
+
+            TvFocusCard(
+                onClick = onAssignEpg,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(Icons.Default.CalendarMonth, contentDescription = null, tint = RoyalGold)
+                    Text(Loc.t("Assign EPG", lang), fontWeight = FontWeight.Bold, fontSize = 14.sp)
                 }
             }
 
@@ -1586,6 +1601,158 @@ fun PinPromptDialog(
                     contentColor = NavyDeep,
                     enabled = pin.length >= 4,
                     onClick = { onSubmit(pin) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun AssignEpgDialog(
+    channel: ChannelItem,
+    searchResults: (String) -> List<Pair<String, String>>,
+    lang: String,
+    onAssign: (xmltvId: String, offsetMinutes: Int) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var query by remember(channel.uniqueKey) { mutableStateOf(channel.name) }
+    var offsetMin by remember(channel.uniqueKey) { mutableStateOf(0) }
+    val matches = remember(query) { searchResults(query) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Column(
+            modifier = Modifier
+                .widthIn(min = 500.dp, max = 760.dp)
+                .heightIn(min = 400.dp, max = 580.dp)
+                .background(NavyPanel, RoundedCornerShape(18.dp))
+                .border(2.dp, RoyalGold.copy(alpha = 0.85f), RoundedCornerShape(18.dp))
+                .padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "${Loc.t("Assign EPG", lang)} · ${channel.name}",
+                    color = RoyalGoldLight,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                TvActionButton(
+                    text = Loc.t("Clear EPG Override", lang),
+                    accentColor = DangerRed.copy(alpha = 0.75f),
+                    onClick = { onAssign("", 0) }
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = { Text(Loc.t("Search XMLTV channels...", lang), color = TextMuted, fontSize = 13.sp) },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = RoyalGold,
+                        unfocusedBorderColor = NavyBorder,
+                        focusedTextColor = Color.White,
+                        unfocusedTextColor = TextPrimary
+                    ),
+                    modifier = Modifier.weight(1f).height(50.dp)
+                )
+                TvActionButton(text = "-30m", accentColor = NavySurface, onClick = { offsetMin = (offsetMin - 30).coerceAtLeast(-720) })
+                Text("${offsetMin}m", color = TurqBright, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                TvActionButton(text = "+30m", accentColor = NavySurface, onClick = { offsetMin = (offsetMin + 30).coerceAtMost(720) })
+            }
+
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                itemsIndexed(matches, key = { idx, p -> "epgm_${idx}_${p.first}" }) { _, (xmlId, label) ->
+                    TvFocusCard(
+                        onClick = { onAssign(xmlId, offsetMin) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
+                            Text(label, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                            Text(xmlId, color = TextMuted, fontSize = 11.sp)
+                        }
+                    }
+                }
+            }
+
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                TvActionButton(text = Loc.t("Close", lang), accentColor = NavySurface, onClick = onDismiss)
+            }
+        }
+    }
+}
+
+@Composable
+fun EpgProgramActionDialog(
+    channel: ChannelItem,
+    program: EpgProgram,
+    lang: String,
+    onSetReminder: () -> Unit,
+    onScheduleRecording: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val fmt = remember { SimpleDateFormat("dd/MM HH:mm", Locale.getDefault()) }
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Column(
+            modifier = Modifier
+                .widthIn(min = 380.dp, max = 520.dp)
+                .background(NavyPanel, RoundedCornerShape(18.dp))
+                .border(2.dp, RoyalGold.copy(alpha = 0.85f), RoundedCornerShape(18.dp))
+                .padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(program.title, color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.ExtraBold)
+            Text(
+                text = "${channel.name}  ·  ${fmt.format(Date(program.startUtcMs))} – ${fmt.format(Date(program.endUtcMs))}",
+                color = TurqBright,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold
+            )
+            if (program.description.isNotBlank()) {
+                Text(program.description, color = TextSecondary, fontSize = 13.sp, maxLines = 4, overflow = TextOverflow.Ellipsis)
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                TvActionButton(
+                    text = Loc.t("Set Reminder", lang),
+                    icon = Icons.Default.NotificationsActive,
+                    accentColor = RoyalGold,
+                    contentColor = NavyDeep,
+                    onClick = onSetReminder
+                )
+                TvActionButton(
+                    text = Loc.t("Schedule Recording", lang),
+                    icon = Icons.Default.FiberManualRecord,
+                    accentColor = DangerRed,
+                    onClick = onScheduleRecording
+                )
+                TvActionButton(
+                    text = Loc.t("Close", lang),
+                    accentColor = NavySurface,
+                    onClick = onDismiss
                 )
             }
         }
