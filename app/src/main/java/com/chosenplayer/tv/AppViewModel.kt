@@ -106,6 +106,7 @@ data class AppUiState(
     val liveSearchQuery: String = "",
     val liveSearchEpgHits: Map<String, EpgProgram> = emptyMap(),
     val liveSearchingEpg: Boolean = false,
+    val liveCategoryLoading: Boolean = false,
     val selectedChannel: ChannelItem? = null,
     val previewingChannelKey: String? = null,
     val favorites: Set<String> = emptySet(),
@@ -203,6 +204,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val vodPageCache = LinkedHashMap<String, Triple<List<VodItem>, Boolean, Int>>()
     private val seriesPageCache = LinkedHashMap<String, Triple<List<SeriesItem>, Boolean, Int>>()
     private var liveEpgSearchJob: Job? = null
+    private var liveCategoryLoadJob: Job? = null
     private var pendingStartupChannel: Pair<ChannelItem, Boolean>? = null
     private var activeLiveList: List<ChannelItem> = emptyList()
 
@@ -714,11 +716,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun selectCategory(catId: String) {
         liveEpgSearchJob?.cancel()
+        liveCategoryLoadJob?.cancel()
         _ui.value = _ui.value.copy(
             selectedCategoryId = catId,
             liveSearchQuery = "",
             liveSearchEpgHits = emptyMap(),
             liveSearchingEpg = false,
+            liveCategoryLoading = false,
             categorySwitchNonce = _ui.value.categorySwitchNonce + 1
         )
         val srvId = resolveConnectedServerId() ?: return
@@ -726,6 +730,39 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val cats = cur.lastCategoryByServer.toMutableMap()
         cats[srvId] = catId
         storage.saveSettings(cur.copy(lastCategoryByServer = cats))
+
+        // On-demand fallback: if selected category currently has 0 channels in memory, fetch directly from server!
+        if (catId != "*" && !catId.startsWith("custom:")) {
+            val srvState = _ui.value.servers.firstOrNull { it.profile.id == srvId && it.connected }
+            val hasAny = srvState?.liveChannels?.any { it.categoryId == catId || catId in it.categoryIds } == true
+            val prov = providers[srvId]
+            if (!hasAny && prov != null) {
+                _ui.value = _ui.value.copy(liveCategoryLoading = true)
+                liveCategoryLoadJob = viewModelScope.launch {
+                    delay(180)
+                    val fetched = runCatching { prov.getLiveChannels(catId) }.getOrDefault(emptyList())
+                    if (_ui.value.activeServerId != srvId || _ui.value.selectedCategoryId != catId) return@launch
+                    if (fetched.isNotEmpty()) {
+                        updateServerState(srvId) { st ->
+                            val byId = LinkedHashMap<String, ChannelItem>()
+                            for (c in st.liveChannels) byId[c.id] = c
+                            for (c in fetched) {
+                                val prev = byId[c.id]
+                                if (prev == null) {
+                                    byId[c.id] = c
+                                } else {
+                                    val mergedCats = (prev.categoryIds + prev.categoryId + c.categoryIds + catId)
+                                        .filter { it.isNotBlank() }.distinct()
+                                    byId[c.id] = prev.copy(categoryIds = mergedCats)
+                                }
+                            }
+                            st.copy(liveChannels = byId.values.toList())
+                        }
+                    }
+                    _ui.value = _ui.value.copy(liveCategoryLoading = false)
+                }
+            }
+        }
     }
 
     fun retriggerLiveEpgSearchIfActive() {
@@ -837,7 +874,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             else -> {
                 activeSrv.liveChannels.filter { ch ->
-                    ch.categoryId == state.selectedCategoryId && ch.uniqueKey !in hiddenChs
+                    (ch.categoryId == state.selectedCategoryId || state.selectedCategoryId in ch.categoryIds) && ch.uniqueKey !in hiddenChs
                 }
             }
         }

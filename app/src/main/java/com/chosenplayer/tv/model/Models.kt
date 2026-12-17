@@ -50,6 +50,7 @@ data class ChannelItem(
     val id: String,
     val name: String,
     val categoryId: String,
+    val categoryIds: List<String> = emptyList(),
     val categoryName: String = "",
     val logoUrl: String = "",
     val streamUrl: String = "",

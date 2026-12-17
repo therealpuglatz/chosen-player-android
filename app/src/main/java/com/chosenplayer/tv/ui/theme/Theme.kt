@@ -1,6 +1,8 @@
 package com.chosenplayer.tv.ui.theme
 
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -47,33 +49,33 @@ enum class AppThemePreset(
         id = "obsidian",
         titleEn = "Obsidian (Vesper Dark)",
         titleHe = "אובסידיאן (כהה בסגנון Vesper)",
-        subtitleEn = "Pure Pitch Black & Crimson Glow",
-        subtitleHe = "שחור עמוק OLED והדגשות ארגמן",
-        swatches = listOf(Color(0xFF09090C), Color(0xFF1A1A22), Color(0xFFE1485C)),
+        subtitleEn = "Charcoal Graphite & Crimson Glow",
+        subtitleHe = "גרפיט כהה קריא במיוחד והדגשות ארגמן",
+        swatches = listOf(Color(0xFF12141B), Color(0xFF262A38), Color(0xFFE1485C)),
         palette = AppColorPalette(
-            bgDeep = Color(0xFF07070A),
-            bgMain = Color(0xFF0C0C10),
-            bgPanel = Color(0xFF14141A),
-            bgSurface = Color(0xFF1D1D26),
-            cardIdle = Color(0xFF181820),
-            border = Color(0xFF2D2D3A),
-            accentPrimary = Color(0xFFE1485C),
-            accentPrimaryLight = Color(0xFFF88494),
+            bgDeep = Color(0xFF0B0D12),
+            bgMain = Color(0xFF12141C),
+            bgPanel = Color(0xFF1B1E29),
+            bgSurface = Color(0xFF262B3A),
+            cardIdle = Color(0xFF202432),
+            border = Color(0xFF3E455C),
+            accentPrimary = Color(0xFFE54D62),
+            accentPrimaryLight = Color(0xFFFF96A4),
             accentPrimaryDark = Color(0xFFB32A3E),
-            accentSecondary = Color(0xFFE1485C),
-            accentSecondaryBright = Color(0xFFFCA5B0),
-            focusedSurface = Color(0xFF2B222A),
-            pressedSurface = Color(0xFF3A2832),
-            selectedSurface = Color(0xFF341822),
-            epgPanelBg = Color(0xFF111116),
-            epgPanelFocusedBg = Color(0xFF1C1820),
-            splashTop = Color(0xFF1E1016),
-            splashMid = Color(0xFF0F0B0E),
-            splashEdge = Color(0xFF060608),
+            accentSecondary = Color(0xFFE54D62),
+            accentSecondaryBright = Color(0xFFFFB2BC),
+            focusedSurface = Color(0xFF362834),
+            pressedSurface = Color(0xFF472E3B),
+            selectedSurface = Color(0xFF3F1E2A),
+            epgPanelBg = Color(0xFF161922),
+            epgPanelFocusedBg = Color(0xFF24202C),
+            splashTop = Color(0xFF24141C),
+            splashMid = Color(0xFF141118),
+            splashEdge = Color(0xFF090A0E),
             sportsAccent = Color(0xFFF59E0B),
-            textPrimary = Color(0xFFF8F8FC),
-            textSecondary = Color(0xFFE2E4EE),
-            textMuted = Color(0xFF9CA0B2)
+            textPrimary = Color(0xFFFFFFFF),
+            textSecondary = Color(0xFFEDF0F8),
+            textMuted = Color(0xFFB5BCD0)
         )
     ),
     CORONATION(
@@ -302,8 +304,9 @@ fun ChosenPlayerTheme(
         outline = p.border,
         error = DangerRed
     )
-    MaterialTheme(
-        colorScheme = colors,
-        content = content
-    )
+    MaterialTheme(colorScheme = colors) {
+        CompositionLocalProvider(LocalContentColor provides p.textPrimary) {
+            content()
+        }
+    }
 }

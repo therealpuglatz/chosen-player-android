@@ -89,13 +89,33 @@ class XtreamProvider(
         }
     }
 
+    private fun nextCategoryIdsSafe(reader: JsonReader): List<String> {
+        val out = ArrayList<String>()
+        when (reader.peek()) {
+            JsonToken.BEGIN_ARRAY -> {
+                reader.beginArray()
+                while (reader.hasNext()) {
+                    val v = nextStringSafe(reader).trim()
+                    if (v.isNotEmpty() && v != "0") out.add(v)
+                }
+                reader.endArray()
+            }
+            JsonToken.STRING, JsonToken.NUMBER -> {
+                val v = nextStringSafe(reader).trim()
+                if (v.isNotEmpty() && v != "0") out.add(v)
+            }
+            else -> reader.skipValue()
+        }
+        return out
+    }
+
     private suspend fun <T> streamJsonArray(url: String, parseItem: (JsonReader) -> T?): List<T> =
         withContext(Dispatchers.IO) {
             val req = Request.Builder()
                 .url(url)
-                .header("User-Agent", "ChosenPlayer/1.2 (AndroidTV)")
+                .header("User-Agent", "VLC/3.0.20 LibVLC/3.0.20")
                 .build()
-            SharedHttp.client.newCall(req).execute().use { resp ->
+            SharedHttp.longReadClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
                 val body = resp.body ?: return@use emptyList()
                 val reader = JsonReader(InputStreamReader(body.byteStream(), Charsets.UTF_8))
@@ -123,7 +143,7 @@ class XtreamProvider(
     private suspend fun getText(url: String): String = withContext(Dispatchers.IO) {
         val req = Request.Builder()
             .url(url)
-            .header("User-Agent", "ChosenPlayer/1.2 (AndroidTV)")
+            .header("User-Agent", "VLC/3.0.20 LibVLC/3.0.20")
             .build()
         SharedHttp.client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
@@ -195,13 +215,14 @@ class XtreamProvider(
         return list
     }
 
-    private suspend fun loadAllLiveStreams(): List<ChannelItem> {
+    private suspend fun loadLiveStreamsForUrl(url: String, fallbackCatId: String = ""): List<ChannelItem> {
         val uEnc = URLEncoder.encode(username, "UTF-8")
         val pEnc = URLEncoder.encode(password, "UTF-8")
-        return streamJsonArray(apiUrl("get_live_streams")) { r ->
+        return streamJsonArray(url) { r ->
             var id = ""
             var name = ""
             var catId = ""
+            var catIds: List<String> = emptyList()
             var epgId = ""
             var logo = ""
             var tvArchive = 0
@@ -213,6 +234,7 @@ class XtreamProvider(
                     "stream_id" -> id = nextStringSafe(r).trim()
                     "name" -> name = nextStringSafe(r).trim()
                     "category_id" -> catId = nextStringSafe(r).trim()
+                    "category_ids" -> catIds = nextCategoryIdsSafe(r)
                     "epg_channel_id" -> epgId = nextStringSafe(r).trim()
                     "stream_icon" -> logo = nextStringSafe(r).trim()
                     "tv_archive" -> tvArchive = nextStringSafe(r).toIntOrNull() ?: 0
@@ -223,8 +245,13 @@ class XtreamProvider(
             }
             r.endObject()
             if (id.isEmpty()) return@streamJsonArray null
+            val allCats = LinkedHashSet<String>()
+            if (catId.isNotEmpty() && catId != "0") allCats.add(catId)
+            allCats.addAll(catIds)
+            if (fallbackCatId.isNotEmpty() && fallbackCatId != "*") allCats.add(fallbackCatId)
+            val primaryCat = allCats.firstOrNull() ?: catId.ifBlank { fallbackCatId }
             val finalName = name.ifBlank { "Channel $id" }
-            val catName = liveCatMap[catId] ?: ""
+            val catName = liveCatMap[primaryCat] ?: allCats.firstNotNullOfOrNull { liveCatMap[it] } ?: ""
             val isRadio = streamType.contains("radio", ignoreCase = true) ||
                 catName.contains("radio", ignoreCase = true) ||
                 catName.contains("רדיו")
@@ -233,7 +260,8 @@ class XtreamProvider(
                 serverId = serverId,
                 id = id,
                 name = finalName,
-                categoryId = catId,
+                categoryId = primaryCat,
+                categoryIds = allCats.toList(),
                 categoryName = catName,
                 logoUrl = logo,
                 streamUrl = "$baseUrl/live/$uEnc/$pEnc/$id.ts",
@@ -248,10 +276,31 @@ class XtreamProvider(
         }
     }
 
+    private suspend fun loadAllLiveStreams(): List<ChannelItem> = loadLiveStreamsForUrl(apiUrl("get_live_streams"))
+
     override suspend fun getLiveChannels(categoryId: String): List<ChannelItem> {
         if (cachedLive.isEmpty()) cachedLive = loadAllLiveStreams()
         if (categoryId.isBlank() || categoryId == "*") return cachedLive
-        return cachedLive.filter { it.categoryId == categoryId }
+        val filtered = cachedLive.filter { it.categoryId == categoryId || categoryId in it.categoryIds }
+        if (filtered.isNotEmpty()) return filtered
+        // On-demand per-category fallback for huge Xtream servers (e.g. line.bure.online) where bulk list was partial or category_id differed
+        val fetched = runCatching {
+            loadLiveStreamsForUrl(apiUrl("get_live_streams", "&category_id=${URLEncoder.encode(categoryId, "UTF-8")}"), fallbackCatId = categoryId)
+        }.getOrDefault(emptyList())
+        if (fetched.isNotEmpty()) {
+            val existingById = cachedLive.associateBy { it.id }.toMutableMap()
+            for (ch in fetched) {
+                val prev = existingById[ch.id]
+                if (prev == null) {
+                    existingById[ch.id] = ch
+                } else {
+                    val mergedCats = (prev.categoryIds + prev.categoryId + ch.categoryIds + categoryId).filter { it.isNotBlank() }.distinct()
+                    existingById[ch.id] = prev.copy(categoryIds = mergedCats)
+                }
+            }
+            cachedLive = existingById.values.toList()
+        }
+        return fetched
     }
 
     private suspend fun ensureVodCache(): List<VodItem> {
@@ -407,30 +456,54 @@ class XtreamProvider(
 
     private suspend fun getSeriesInfoJson(seriesId: String): JSONObject? {
         seriesInfoCache[seriesId]?.let { return it }
-        val raw = runCatching { getText(apiUrl("get_series_info", "&series_id=$seriesId")).trim() }.getOrDefault("")
-        if (!raw.startsWith("{")) return null
+        var raw = runCatching { getText(apiUrl("get_series_info", "&series_id=$seriesId")) }.getOrDefault("")
+            .trim().trimStart('﻿').trim()
+        val firstBrace = raw.indexOf('{')
+        val lastBrace = raw.lastIndexOf('}')
+        if (firstBrace < 0 || lastBrace <= firstBrace) return null
+        raw = raw.substring(firstBrace, lastBrace + 1)
         val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return null
         seriesInfoCache[seriesId] = obj
         return obj
     }
 
-    private fun parseXtreamEpisodeArray(seriesId: String, seasonNum: Int, arr: org.json.JSONArray): List<EpisodeItem> {
+    private fun extractEpisodeObjects(container: Any?): List<JSONObject> {
+        val out = ArrayList<JSONObject>()
+        when (container) {
+            is org.json.JSONArray -> {
+                for (i in 0 until container.length()) {
+                    container.optJSONObject(i)?.let { out.add(it) }
+                }
+            }
+            is JSONObject -> {
+                val keys = container.keys()
+                while (keys.hasNext()) {
+                    container.optJSONObject(keys.next())?.let { out.add(it) }
+                }
+            }
+        }
+        return out
+    }
+
+    private fun parseXtreamEpisodeObjects(seriesId: String, seasonNum: Int, objs: List<JSONObject>): List<EpisodeItem> {
         val uEnc = URLEncoder.encode(username, "UTF-8")
         val pEnc = URLEncoder.encode(password, "UTF-8")
-        val list = ArrayList<EpisodeItem>(arr.length())
-        for (i in 0 until arr.length()) {
-            val e = arr.optJSONObject(i) ?: continue
-            val epId = e.optString("id", "").trim()
-            if (epId.isEmpty()) continue
-            val epNum = e.optString("episode_num", "").toIntOrNull() ?: (i + 1)
+        val list = ArrayList<EpisodeItem>(objs.size)
+        objs.forEachIndexed { i, e ->
+            val epId = e.optString("id", e.optString("stream_id", "")).trim()
+            if (epId.isEmpty()) return@forEachIndexed
+            val epNum = e.optString("episode_num", e.optString("episode", "")).toIntOrNull() ?: (i + 1)
             val title = SharedHttp.pickCleanTitle(e.optString("title", ""), e.optString("name", ""), fallback = "Episode $epNum")
             val ext = e.optString("container_extension", "mp4").trim().trimStart('.').ifBlank { "mp4" }
-            val url = "$baseUrl/series/$uEnc/$pEnc/$epId.$ext"
+            val directSrc = e.optString("direct_source", "").trim()
+            val url = if (directSrc.startsWith("http://", true) || directSrc.startsWith("https://", true)) directSrc
+            else "$baseUrl/series/$uEnc/$pEnc/$epId.$ext"
             list.add(
                 EpisodeItem(
                     serverId = serverId,
                     seriesId = seriesId,
                     seasonNumber = seasonNum,
+                    seasonId = seasonNum.toString(),
                     episodeNumber = epNum,
                     id = epId,
                     title = title,
@@ -450,21 +523,40 @@ class XtreamProvider(
             val keys = epsRaw.keys()
             while (keys.hasNext()) {
                 val k = keys.next()
-                val num = k.toIntOrNull() ?: (list.size + 1)
-                val epArr = epsRaw.optJSONArray(k) ?: continue
-                val eps = parseXtreamEpisodeArray(series.id, num, epArr)
+                val num = Regex("\d+").find(k)?.value?.toIntOrNull() ?: (list.size + 1)
+                val epObjs = extractEpisodeObjects(epsRaw.opt(k))
+                val eps = parseXtreamEpisodeObjects(series.id, num, epObjs)
                 if (eps.isNotEmpty()) {
                     list.add(SeasonItem(id = k, seasonNumber = num, name = "Season $num (${eps.size})", preloadedEpisodes = eps))
                 }
             }
         } else if (epsRaw is org.json.JSONArray) {
-            // Some Xtream servers return "episodes": [ [...], [...] ] as a JSONArray!
+            val flatBySeason = LinkedHashMap<Int, ArrayList<JSONObject>>()
             for (i in 0 until epsRaw.length()) {
-                val epArr = epsRaw.optJSONArray(i) ?: continue
-                val num = i + 1
-                val eps = parseXtreamEpisodeArray(series.id, num, epArr)
+                val elem = epsRaw.opt(i) ?: continue
+                if (elem is org.json.JSONArray) {
+                    val num = i + 1
+                    val eps = parseXtreamEpisodeObjects(series.id, num, extractEpisodeObjects(elem))
+                    if (eps.isNotEmpty()) {
+                        list.add(SeasonItem(id = num.toString(), seasonNumber = num, name = "Season $num (${eps.size})", preloadedEpisodes = eps))
+                    }
+                } else if (elem is JSONObject) {
+                    if (elem.has("id") || elem.has("stream_id")) {
+                        val sNum = elem.optString("season", elem.optString("season_num", "1")).toIntOrNull()?.coerceAtLeast(1) ?: 1
+                        flatBySeason.getOrPut(sNum) { ArrayList() }.add(elem)
+                    } else {
+                        val num = i + 1
+                        val eps = parseXtreamEpisodeObjects(series.id, num, extractEpisodeObjects(elem))
+                        if (eps.isNotEmpty()) {
+                            list.add(SeasonItem(id = num.toString(), seasonNumber = num, name = "Season $num (${eps.size})", preloadedEpisodes = eps))
+                        }
+                    }
+                }
+            }
+            for ((sNum, epObjs) in flatBySeason) {
+                val eps = parseXtreamEpisodeObjects(series.id, sNum, epObjs)
                 if (eps.isNotEmpty()) {
-                    list.add(SeasonItem(id = num.toString(), seasonNumber = num, name = "Season $num (${eps.size})", preloadedEpisodes = eps))
+                    list.add(SeasonItem(id = sNum.toString(), seasonNumber = sNum, name = "Season $sNum (${eps.size})", preloadedEpisodes = eps))
                 }
             }
         }

@@ -7,10 +7,14 @@ import java.util.concurrent.TimeUnit
 object SharedHttp {
     val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(18, TimeUnit.SECONDS)
-        .readTimeout(35, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
+        .build()
+
+    val longReadClient: OkHttpClient = client.newBuilder()
+        .readTimeout(95, TimeUnit.SECONDS)
         .build()
 
     fun isBadPlaceholderTitle(s: String): Boolean {

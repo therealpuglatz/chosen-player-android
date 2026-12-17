@@ -1546,7 +1546,11 @@ private fun LiveTvWorkspace(
 
                 if (channels.isEmpty()) {
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text(Loc.t("No channels found", lang), color = TextMuted)
+                        if (state.liveCategoryLoading) {
+                            CircularProgressIndicator(color = RoyalGold, modifier = Modifier.size(28.dp))
+                        } else {
+                            Text(Loc.t("No channels found", lang), color = TextMuted)
+                        }
                     }
                 } else {
                     val targetFocusKey = state.selectedChannel?.uniqueKey ?: channels.first().uniqueKey
@@ -2169,7 +2173,11 @@ private fun ColumnScope.VesperLiveTvWideWorkspace(
 
             if (channels.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text(Loc.t("No channels found", lang), color = TextMuted)
+                    if (state.liveCategoryLoading) {
+                        CircularProgressIndicator(color = RoyalGold, modifier = Modifier.size(28.dp))
+                    } else {
+                        Text(Loc.t("No channels found", lang), color = TextMuted)
+                    }
                 }
             } else {
                 val targetFocusKey = state.selectedChannel?.uniqueKey ?: channels.first().uniqueKey
@@ -2583,7 +2591,7 @@ private fun VodWorkspace(vm: AppViewModel, state: AppUiState) {
         return
     }
 
-    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -2603,8 +2611,8 @@ private fun VodWorkspace(vm: AppViewModel, state: AppUiState) {
             OutlinedTextField(
                 value = state.vodSearchQuery,
                 onValueChange = { vm.onVodSearchQueryChanged(it) },
-                placeholder = { Text(Loc.t("Search movies...", lang), color = TextMuted, fontSize = 13.sp) },
-                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = RoyalGold) },
+                placeholder = { Text(Loc.t("Search movies...", lang), color = TextMuted, fontSize = 12.sp) },
+                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = RoyalGold, modifier = Modifier.size(18.dp)) },
                 singleLine = true,
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = RoyalGold,
@@ -2612,7 +2620,7 @@ private fun VodWorkspace(vm: AppViewModel, state: AppUiState) {
                     focusedTextColor = Color.White,
                     unfocusedTextColor = TextPrimary
                 ),
-                modifier = Modifier.weight(1f).height(52.dp)
+                modifier = Modifier.weight(1f).height(46.dp)
             )
             if (state.vodSearchQuery.isNotEmpty()) {
                 TvActionButton(
@@ -2714,38 +2722,6 @@ private fun VodWorkspace(vm: AppViewModel, state: AppUiState) {
 
         val continueVod = remember(state.watchProgress) { vm.getContinueWatchingForType("vod") }
         val vodWatchlist = remember(state.watchlist) { state.watchlist.filter { it.mediaType == "vod" } }
-        if (state.vodSearchQuery.isBlank() && (continueVod.isNotEmpty() || vodWatchlist.isNotEmpty())) {
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                itemsIndexed(continueVod, key = { idx, e -> "cw_${idx}_${e.mediaKey}" }) { _, entry ->
-                    TvFocusCard(
-                        onClick = { vm.resumeVodFromEntry(entry) },
-                        modifier = Modifier.width(205.dp)
-                    ) {
-                        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text("▶ ${Loc.t("Continue Watching", lang)}", color = RoyalGoldLight, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
-                            Text(entry.title, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            LinearProgressIndicator(
-                                progress = { entry.progressFraction },
-                                color = RoyalGold,
-                                trackColor = NavyDeep,
-                                modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(3.dp))
-                            )
-                        }
-                    }
-                }
-                itemsIndexed(vodWatchlist, key = { idx, w -> "wl_${idx}_${w.mediaKey}" }) { _, wl ->
-                    TvFocusCard(
-                        onClick = { vm.openWatchlistVod(wl) },
-                        modifier = Modifier.width(185.dp)
-                    ) {
-                        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text("★ ${Loc.t("Watchlist", lang)}", color = TurqBright, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
-                            Text(wl.title, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
-                }
-            }
-        }
 
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             if (state.vodLoading) {
@@ -2754,6 +2730,9 @@ private fun VodWorkspace(vm: AppViewModel, state: AppUiState) {
                 Text(Loc.t("No movies available on this server", lang), color = TextMuted, modifier = Modifier.align(Alignment.Center))
             } else {
                 val vodGridState = rememberLazyGridState()
+                LaunchedEffect(state.vodCategoryId, state.activeServerId) {
+                    vodGridState.scrollToItem(0)
+                }
                 val nearBottom by remember(state.vodItems.size) {
                     derivedStateOf {
                         val lastIdx = vodGridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
@@ -2767,11 +2746,46 @@ private fun VodWorkspace(vm: AppViewModel, state: AppUiState) {
                 }
                 LazyVerticalGrid(
                     state = vodGridState,
-                    columns = GridCells.Adaptive(minSize = 152.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    columns = GridCells.Adaptive(minSize = 138.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    contentPadding = PaddingValues(top = 4.dp, bottom = 18.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
+                    if (state.vodSearchQuery.isBlank() && (continueVod.isNotEmpty() || vodWatchlist.isNotEmpty())) {
+                        item(key = "vod_cw_shelf", span = { GridItemSpan(maxLineSpan) }) {
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                itemsIndexed(continueVod, key = { idx, e -> "cw_${idx}_${e.mediaKey}" }) { _, entry ->
+                                    TvFocusCard(
+                                        onClick = { vm.resumeVodFromEntry(entry) },
+                                        modifier = Modifier.width(205.dp)
+                                    ) {
+                                        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Text("▶ ${Loc.t("Continue Watching", lang)}", color = RoyalGoldLight, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
+                                            Text(entry.title, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            LinearProgressIndicator(
+                                                progress = { entry.progressFraction },
+                                                color = RoyalGold,
+                                                trackColor = NavyDeep,
+                                                modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(3.dp))
+                                            )
+                                        }
+                                    }
+                                }
+                                itemsIndexed(vodWatchlist, key = { idx, w -> "wl_${idx}_${w.mediaKey}" }) { _, wl ->
+                                    TvFocusCard(
+                                        onClick = { vm.openWatchlistVod(wl) },
+                                        modifier = Modifier.width(185.dp)
+                                    ) {
+                                        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Text("★ ${Loc.t("Watchlist", lang)}", color = TurqBright, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
+                                            Text(wl.title, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     itemsIndexed(state.vodItems, key = { idx, m -> "${idx}_${m.uniqueKey}" }) { _, movie ->
                         val selected = state.selectedVod?.uniqueKey == movie.uniqueKey
                         val cleanYear = formatCleanYear(movie.year)
@@ -2786,15 +2800,20 @@ private fun VodWorkspace(vm: AppViewModel, state: AppUiState) {
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .height(190.dp)
-                                        .background(NavyDeep)
+                                        .height(158.dp)
+                                        .background(NavyDeep),
+                                    contentAlignment = Alignment.Center
                                 ) {
-                                    AsyncImage(
-                                        model = movie.posterUrl,
-                                        contentDescription = movie.name,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier.fillMaxSize()
-                                    )
+                                    if (movie.posterUrl.isBlank()) {
+                                        Icon(Icons.Default.Movie, contentDescription = null, tint = TextMuted.copy(alpha = 0.45f), modifier = Modifier.size(40.dp))
+                                    } else {
+                                        AsyncImage(
+                                            model = movie.posterUrl,
+                                            contentDescription = movie.name,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                    }
                                     if (cleanYear.isNotEmpty()) {
                                         Text(
                                             text = cleanYear,
@@ -2803,9 +2822,9 @@ private fun VodWorkspace(vm: AppViewModel, state: AppUiState) {
                                             fontWeight = FontWeight.Bold,
                                             modifier = Modifier
                                                 .align(Alignment.TopStart)
-                                                .padding(6.dp)
-                                                .background(Color.Black.copy(alpha = 0.72f), RoundedCornerShape(6.dp))
-                                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                                .padding(5.dp)
+                                                .background(Color.Black.copy(alpha = 0.74f), RoundedCornerShape(6.dp))
+                                                .padding(horizontal = 5.dp, vertical = 2.dp)
                                         )
                                     }
                                     if (cleanRating.isNotEmpty()) {
@@ -2816,9 +2835,9 @@ private fun VodWorkspace(vm: AppViewModel, state: AppUiState) {
                                             fontWeight = FontWeight.ExtraBold,
                                             modifier = Modifier
                                                 .align(Alignment.TopEnd)
-                                                .padding(6.dp)
-                                                .background(Color.Black.copy(alpha = 0.75f), RoundedCornerShape(6.dp))
-                                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                                .padding(5.dp)
+                                                .background(Color.Black.copy(alpha = 0.76f), RoundedCornerShape(6.dp))
+                                                .padding(horizontal = 5.dp, vertical = 2.dp)
                                         )
                                     }
                                     if (movie.isSeries) {
@@ -2829,17 +2848,24 @@ private fun VodWorkspace(vm: AppViewModel, state: AppUiState) {
                                             fontWeight = FontWeight.ExtraBold,
                                             modifier = Modifier
                                                 .align(Alignment.BottomStart)
-                                                .padding(6.dp)
-                                                .background(TurqAccent.copy(alpha = 0.9f), RoundedCornerShape(5.dp))
-                                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                                .padding(5.dp)
+                                                .background(TurqAccent.copy(alpha = 0.92f), RoundedCornerShape(5.dp))
+                                                .padding(horizontal = 5.dp, vertical = 2.dp)
                                         )
                                     }
                                 }
-                                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(44.dp)
+                                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                                    contentAlignment = Alignment.CenterStart
+                                ) {
                                     Text(
                                         text = movie.name,
                                         color = Color.White,
-                                        fontSize = 13.sp,
+                                        fontSize = 12.sp,
+                                        lineHeight = 15.sp,
                                         fontWeight = FontWeight.Bold,
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis
@@ -2888,7 +2914,7 @@ private fun SeriesWorkspace(vm: AppViewModel, state: AppUiState) {
         return
     }
 
-    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -2908,8 +2934,8 @@ private fun SeriesWorkspace(vm: AppViewModel, state: AppUiState) {
             OutlinedTextField(
                 value = state.seriesSearchQuery,
                 onValueChange = { vm.onSeriesSearchQueryChanged(it) },
-                placeholder = { Text(Loc.t("Search series...", lang), color = TextMuted, fontSize = 13.sp) },
-                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = RoyalGold) },
+                placeholder = { Text(Loc.t("Search series...", lang), color = TextMuted, fontSize = 12.sp) },
+                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = RoyalGold, modifier = Modifier.size(18.dp)) },
                 singleLine = true,
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = RoyalGold,
@@ -2917,7 +2943,7 @@ private fun SeriesWorkspace(vm: AppViewModel, state: AppUiState) {
                     focusedTextColor = Color.White,
                     unfocusedTextColor = TextPrimary
                 ),
-                modifier = Modifier.weight(1f).height(52.dp)
+                modifier = Modifier.weight(1f).height(46.dp)
             )
             if (state.seriesSearchQuery.isNotEmpty()) {
                 TvActionButton(
@@ -3018,21 +3044,6 @@ private fun SeriesWorkspace(vm: AppViewModel, state: AppUiState) {
         }
 
         val seriesWatchlist = remember(state.watchlist) { state.watchlist.filter { it.mediaType == "series" } }
-        if (state.seriesSearchQuery.isBlank() && seriesWatchlist.isNotEmpty()) {
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                itemsIndexed(seriesWatchlist, key = { idx, w -> "swl_${idx}_${w.mediaKey}" }) { _, wl ->
-                    TvFocusCard(
-                        onClick = { vm.openWatchlistSeries(wl) },
-                        modifier = Modifier.width(195.dp)
-                    ) {
-                        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text("★ ${Loc.t("Watchlist", lang)}", color = TurqBright, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
-                            Text(wl.title, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
-                }
-            }
-        }
 
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             if (state.seriesLoading) {
@@ -3041,6 +3052,9 @@ private fun SeriesWorkspace(vm: AppViewModel, state: AppUiState) {
                 Text(Loc.t("No series available on this server", lang), color = TextMuted, modifier = Modifier.align(Alignment.Center))
             } else {
                 val seriesGridState = rememberLazyGridState()
+                LaunchedEffect(state.seriesCategoryId, state.activeServerId) {
+                    seriesGridState.scrollToItem(0)
+                }
                 val nearBottom by remember(state.seriesItems.size) {
                     derivedStateOf {
                         val lastIdx = seriesGridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
@@ -3054,11 +3068,29 @@ private fun SeriesWorkspace(vm: AppViewModel, state: AppUiState) {
                 }
                 LazyVerticalGrid(
                     state = seriesGridState,
-                    columns = GridCells.Adaptive(minSize = 152.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    columns = GridCells.Adaptive(minSize = 138.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    contentPadding = PaddingValues(top = 4.dp, bottom = 18.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
+                    if (state.seriesSearchQuery.isBlank() && seriesWatchlist.isNotEmpty()) {
+                        item(key = "ser_wl_shelf", span = { GridItemSpan(maxLineSpan) }) {
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                itemsIndexed(seriesWatchlist, key = { idx, w -> "swl_${idx}_${w.mediaKey}" }) { _, wl ->
+                                    TvFocusCard(
+                                        onClick = { vm.openWatchlistSeries(wl) },
+                                        modifier = Modifier.width(195.dp)
+                                    ) {
+                                        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Text("★ ${Loc.t("Watchlist", lang)}", color = TurqBright, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
+                                            Text(wl.title, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     itemsIndexed(state.seriesItems, key = { idx, s -> "${idx}_${s.uniqueKey}" }) { _, series ->
                         val selected = state.selectedSeries?.uniqueKey == series.uniqueKey
                         val cleanYear = formatCleanYear(series.year)
@@ -3072,15 +3104,20 @@ private fun SeriesWorkspace(vm: AppViewModel, state: AppUiState) {
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .height(190.dp)
-                                        .background(NavyDeep)
+                                        .height(158.dp)
+                                        .background(NavyDeep),
+                                    contentAlignment = Alignment.Center
                                 ) {
-                                    AsyncImage(
-                                        model = series.posterUrl,
-                                        contentDescription = series.name,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier.fillMaxSize()
-                                    )
+                                    if (series.posterUrl.isBlank()) {
+                                        Icon(Icons.Default.Tv, contentDescription = null, tint = TextMuted.copy(alpha = 0.45f), modifier = Modifier.size(40.dp))
+                                    } else {
+                                        AsyncImage(
+                                            model = series.posterUrl,
+                                            contentDescription = series.name,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                    }
                                     if (cleanYear.isNotEmpty()) {
                                         Text(
                                             text = cleanYear,
@@ -3089,9 +3126,9 @@ private fun SeriesWorkspace(vm: AppViewModel, state: AppUiState) {
                                             fontWeight = FontWeight.Bold,
                                             modifier = Modifier
                                                 .align(Alignment.TopStart)
-                                                .padding(6.dp)
-                                                .background(Color.Black.copy(alpha = 0.72f), RoundedCornerShape(6.dp))
-                                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                                .padding(5.dp)
+                                                .background(Color.Black.copy(alpha = 0.74f), RoundedCornerShape(6.dp))
+                                                .padding(horizontal = 5.dp, vertical = 2.dp)
                                         )
                                     }
                                     if (cleanRating.isNotEmpty()) {
@@ -3102,17 +3139,24 @@ private fun SeriesWorkspace(vm: AppViewModel, state: AppUiState) {
                                             fontWeight = FontWeight.ExtraBold,
                                             modifier = Modifier
                                                 .align(Alignment.TopEnd)
-                                                .padding(6.dp)
-                                                .background(Color.Black.copy(alpha = 0.75f), RoundedCornerShape(6.dp))
-                                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                                .padding(5.dp)
+                                                .background(Color.Black.copy(alpha = 0.76f), RoundedCornerShape(6.dp))
+                                                .padding(horizontal = 5.dp, vertical = 2.dp)
                                         )
                                     }
                                 }
-                                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(44.dp)
+                                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                                    contentAlignment = Alignment.CenterStart
+                                ) {
                                     Text(
                                         text = series.name,
                                         color = Color.White,
-                                        fontSize = 13.sp,
+                                        fontSize = 12.sp,
+                                        lineHeight = 15.sp,
                                         fontWeight = FontWeight.Bold,
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis

@@ -7,6 +7,7 @@ import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -128,7 +129,10 @@ fun TvFocusCardStateful(
             focusedGlow = Glow(elevationColor = RoyalGold.copy(alpha = 0.48f), elevation = 10.dp)
         )
     ) {
-        content(isFocused)
+        val effectiveFg = if (isFocused) Color.White else TextPrimary
+        CompositionLocalProvider(LocalContentColor provides effectiveFg) {
+            content(isFocused)
+        }
     }
 }
 
@@ -172,16 +176,25 @@ fun TvActionButton(
     enabled: Boolean = true
 ) {
     val shape = RoundedCornerShape(10.dp)
+    var isFocused by remember { mutableStateOf(false) }
+    val focusedBg = RoyalGold
+    val focusedFg = if (activeThemePreset == AppThemePreset.OBSIDIAN) Color.White else NavyDeep
+    val finalFg = when {
+        !enabled -> TextMuted
+        isFocused -> focusedFg
+        else -> contentColor
+    }
+
     TvSurface(
         onClick = onClick,
         enabled = enabled,
-        modifier = modifier,
+        modifier = modifier.onFocusChanged { isFocused = it.isFocused },
         shape = ClickableSurfaceDefaults.shape(shape = shape, focusedShape = shape),
         colors = ClickableSurfaceDefaults.colors(
             containerColor = accentColor,
             contentColor = contentColor,
-            focusedContainerColor = RoyalGold,
-            focusedContentColor = NavyDeep,
+            focusedContainerColor = focusedBg,
+            focusedContentColor = focusedFg,
             disabledContainerColor = NavySurface.copy(alpha = 0.55f),
             disabledContentColor = TextMuted
         ),
@@ -189,26 +202,29 @@ fun TvActionButton(
             border = Border(border = BorderStroke(1.dp, Color.White.copy(alpha = 0.25f)), shape = shape),
             focusedBorder = Border(border = BorderStroke(2.5.dp, Color.White), shape = shape)
         ),
-        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.06f),
+        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.05f),
         glow = ClickableSurfaceDefaults.glow(
             focusedGlow = Glow(elevationColor = RoyalGold.copy(alpha = 0.55f), elevation = 10.dp)
         )
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            if (icon != null) {
-                Icon(imageVector = icon, contentDescription = null, modifier = Modifier.size(18.dp))
+        CompositionLocalProvider(LocalContentColor provides finalFg) {
+            Row(
+                modifier = Modifier.padding(horizontal = 13.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (icon != null) {
+                    Icon(imageVector = icon, contentDescription = null, tint = finalFg, modifier = Modifier.size(17.dp))
+                }
+                Text(
+                    text = text,
+                    color = finalFg,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
-            Text(
-                text = text,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
         }
     }
 }
@@ -224,17 +240,26 @@ fun TvNavRailButton(
     onClick: () -> Unit
 ) {
     val shape = RoundedCornerShape(12.dp)
+    var isFocused by remember { mutableStateOf(false) }
+    val focusedFg = if (activeThemePreset == AppThemePreset.OBSIDIAN) Color.White else NavyDeep
+    val finalFg = when {
+        isFocused -> focusedFg
+        selected -> Color.White
+        else -> TextSecondary
+    }
+
     TvSurface(
         onClick = onClick,
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 3.dp),
+            .padding(vertical = 3.dp)
+            .onFocusChanged { isFocused = it.isFocused },
         shape = ClickableSurfaceDefaults.shape(shape = shape, focusedShape = shape),
         colors = ClickableSurfaceDefaults.colors(
             containerColor = if (selected) TurqAccent.copy(alpha = 0.55f) else NavyCardIdle,
             contentColor = if (selected) Color.White else TextSecondary,
             focusedContainerColor = RoyalGold,
-            focusedContentColor = NavyDeep
+            focusedContentColor = focusedFg
         ),
         border = ClickableSurfaceDefaults.border(
             border = if (selected) {
@@ -249,39 +274,42 @@ fun TvNavRailButton(
             focusedGlow = Glow(elevationColor = RoyalGold.copy(alpha = 0.5f), elevation = 10.dp)
         )
     ) {
-        if (collapsed) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 10.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(imageVector = icon, contentDescription = label, modifier = Modifier.size(22.dp))
-            }
-        } else {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Icon(imageVector = icon, contentDescription = label, modifier = Modifier.size(20.dp))
-                Text(
-                    text = label,
-                    fontSize = 14.sp,
-                    fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                if (!badge.isNullOrBlank()) {
+        CompositionLocalProvider(LocalContentColor provides finalFg) {
+            if (collapsed) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 10.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(imageVector = icon, contentDescription = label, tint = finalFg, modifier = Modifier.size(22.dp))
+                }
+            } else {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(imageVector = icon, contentDescription = label, tint = finalFg, modifier = Modifier.size(20.dp))
                     Text(
-                        text = badge,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = RoyalGoldLight
+                        text = label,
+                        color = finalFg,
+                        fontSize = 14.sp,
+                        fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
                     )
+                    if (!badge.isNullOrBlank()) {
+                        Text(
+                            text = badge,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = if (isFocused) focusedFg else RoyalGoldLight
+                        )
+                    }
                 }
             }
         }
