@@ -196,7 +196,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var vodSuggestJob: Job? = null
     private var seriesSuggestJob: Job? = null
     private var vodLoadJob: Job? = null
-    private var seriesLoadJob: Job? = null
+    private var seriesCatalogJob: Job? = null
     private var vodMoreJob: Job? = null
     private var seriesMoreJob: Job? = null
     private var pairingServer: PhonePairingServer? = null
@@ -1540,7 +1540,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val srvId = resolveConnectedServerId() ?: return
         val prov = providers[srvId] ?: return
         seriesSuggestJob?.cancel()
-        seriesLoadJob?.cancel()
+        seriesCatalogJob?.cancel()
         seriesMoreJob?.cancel()
         val trimmed = searchQuery.trim()
         val cacheKey = "$srvId|$categoryId"
@@ -1575,7 +1575,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             seriesHasMore = false,
             seriesSuggestions = if (trimmed.length < 2) emptyList() else _ui.value.seriesSuggestions
         )
-        seriesLoadJob = viewModelScope.launch {
+        seriesCatalogJob = viewModelScope.launch {
             val srvState = _ui.value.servers.firstOrNull { it.profile.id == srvId }
             if (srvState != null && srvState.seriesCategories.isEmpty()) {
                 val fetchedCats = runCatching { prov.getCategories("series") }.getOrDefault(emptyList())
