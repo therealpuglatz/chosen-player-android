@@ -457,7 +457,7 @@ class XtreamProvider(
     private suspend fun getSeriesInfoJson(seriesId: String): JSONObject? {
         seriesInfoCache[seriesId]?.let { return it }
         var raw = runCatching { getText(apiUrl("get_series_info", "&series_id=$seriesId")) }.getOrDefault("")
-            .trim().trimStart('﻿').trim()
+            .trim().trimStart('\uFEFF').trim()
         val firstBrace = raw.indexOf('{')
         val lastBrace = raw.lastIndexOf('}')
         if (firstBrace < 0 || lastBrace <= firstBrace) return null
@@ -523,7 +523,7 @@ class XtreamProvider(
             val keys = epsRaw.keys()
             while (keys.hasNext()) {
                 val k = keys.next()
-                val num = Regex("\d+").find(k)?.value?.toIntOrNull() ?: (list.size + 1)
+                val num = Regex("\\d+").find(k)?.value?.toIntOrNull() ?: (list.size + 1)
                 val epObjs = extractEpisodeObjects(epsRaw.opt(k))
                 val eps = parseXtreamEpisodeObjects(series.id, num, epObjs)
                 if (eps.isNotEmpty()) {
