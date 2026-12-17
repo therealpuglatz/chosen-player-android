@@ -34,6 +34,7 @@ class MainActivity : ComponentActivity() {
             BackHandler(enabled = true) {
                 when {
                     state.isFullscreen -> viewModel.setFullscreen(false)
+                    state.showQrPairingDialog -> viewModel.closeQrPairingDialog()
                     state.showExitDialog -> viewModel.dismissExitDialog()
                     else -> viewModel.requestExitDialog()
                 }

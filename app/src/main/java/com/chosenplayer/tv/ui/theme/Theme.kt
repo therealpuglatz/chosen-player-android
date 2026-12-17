@@ -43,6 +43,39 @@ enum class AppThemePreset(
     val swatches: List<Color>,
     val palette: AppColorPalette
 ) {
+    OBSIDIAN(
+        id = "obsidian",
+        titleEn = "Obsidian (Vesper Dark)",
+        titleHe = "אובסידיאן (כהה בסגנון Vesper)",
+        subtitleEn = "Pure Pitch Black & Crimson Glow",
+        subtitleHe = "שחור עמוק OLED והדגשות ארגמן",
+        swatches = listOf(Color(0xFF09090C), Color(0xFF1A1A22), Color(0xFFE1485C)),
+        palette = AppColorPalette(
+            bgDeep = Color(0xFF07070A),
+            bgMain = Color(0xFF0C0C10),
+            bgPanel = Color(0xFF14141A),
+            bgSurface = Color(0xFF1D1D26),
+            cardIdle = Color(0xFF181820),
+            border = Color(0xFF2D2D3A),
+            accentPrimary = Color(0xFFE1485C),
+            accentPrimaryLight = Color(0xFFF88494),
+            accentPrimaryDark = Color(0xFFB32A3E),
+            accentSecondary = Color(0xFFE1485C),
+            accentSecondaryBright = Color(0xFFFCA5B0),
+            focusedSurface = Color(0xFF2B222A),
+            pressedSurface = Color(0xFF3A2832),
+            selectedSurface = Color(0xFF341822),
+            epgPanelBg = Color(0xFF111116),
+            epgPanelFocusedBg = Color(0xFF1C1820),
+            splashTop = Color(0xFF1E1016),
+            splashMid = Color(0xFF0F0B0E),
+            splashEdge = Color(0xFF060608),
+            sportsAccent = Color(0xFFF59E0B),
+            textPrimary = Color(0xFFF8F8FC),
+            textSecondary = Color(0xFFE2E4EE),
+            textMuted = Color(0xFF9CA0B2)
+        )
+    ),
     CORONATION(
         id = "coronation",
         titleEn = "Coronation (Default)",

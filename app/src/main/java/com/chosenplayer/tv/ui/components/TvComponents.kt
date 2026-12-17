@@ -220,6 +220,7 @@ fun TvNavRailButton(
     icon: ImageVector,
     selected: Boolean,
     badge: String? = null,
+    collapsed: Boolean = false,
     onClick: () -> Unit
 ) {
     val shape = RoundedCornerShape(12.dp)
@@ -248,29 +249,40 @@ fun TvNavRailButton(
             focusedGlow = Glow(elevationColor = RoyalGold.copy(alpha = 0.5f), elevation = 10.dp)
         )
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Icon(imageVector = icon, contentDescription = label, modifier = Modifier.size(20.dp))
-            Text(
-                text = label,
-                fontSize = 14.sp,
-                fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-            if (!badge.isNullOrBlank()) {
+        if (collapsed) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 10.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(imageVector = icon, contentDescription = label, modifier = Modifier.size(22.dp))
+            }
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(imageVector = icon, contentDescription = label, modifier = Modifier.size(20.dp))
                 Text(
-                    text = badge,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = RoyalGoldLight
+                    text = label,
+                    fontSize = 14.sp,
+                    fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
+                if (!badge.isNullOrBlank()) {
+                    Text(
+                        text = badge,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = RoyalGoldLight
+                    )
+                }
             }
         }
     }

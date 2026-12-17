@@ -79,7 +79,8 @@ data class VodItem(
     val description: String = "",
     val cmd: String = "",
     val streamUrl: String = "",
-    val containerExtension: String = "mp4"
+    val containerExtension: String = "mp4",
+    val isSeries: Boolean = false
 ) {
     val uniqueKey: String get() = "$serverId|vod|$id"
 }
@@ -112,6 +113,7 @@ data class EpisodeItem(
     val serverId: String,
     val seriesId: String,
     val seasonNumber: Int,
+    val seasonId: String = "",
     val episodeNumber: Int,
     val id: String,
     val title: String,

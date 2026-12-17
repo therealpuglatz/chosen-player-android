@@ -1,6 +1,7 @@
 package com.chosenplayer.tv.ui
 
 import android.view.KeyEvent
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -11,8 +12,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -30,6 +33,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
@@ -82,6 +86,7 @@ fun ChosenPlayerAppRoot(
     val liveCatListState = rememberLazyListState()
     val liveChannelListState = rememberLazyListState()
     var previewBounds by remember { mutableStateOf<Rect?>(null) }
+    var sidebarHasFocus by remember { mutableStateOf(false) }
 
     Box(modifier = Modifier.fillMaxSize().background(if (state.isFullscreen) Color.Black else NavyMain)) {
         // Layer 1: Main TV Workspace (only mounted when NOT fullscreen and splash finished)
@@ -94,11 +99,18 @@ fun ChosenPlayerAppRoot(
                     .fillMaxSize()
                     .background(NavyMain)
             ) {
+                val sidebarExpanded = state.sidebarPinned ||
+                    sidebarHasFocus ||
+                    state.section == MainSection.HOME ||
+                    state.section == MainSection.SERVERS
                 NavigationSidebar(
                     state = state,
                     recordingsCount = recFiles.size,
                     isRecording = recState.isRecording,
                     compact = isCompactPhone,
+                    expanded = sidebarExpanded,
+                    onFocusStateChanged = { sidebarHasFocus = it },
+                    onTogglePin = { vm.toggleSidebarPinned() },
                     onSelectSection = { vm.setSection(it) }
                 )
 
@@ -121,6 +133,7 @@ fun ChosenPlayerAppRoot(
 
                     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                         when (state.section) {
+                            MainSection.HOME -> HomeWorkspace(vm = vm, state = state)
                             MainSection.SEARCH -> SearchWorkspace(vm = vm, state = state, recState = recState)
                             MainSection.LIVE_TV -> LiveTvWorkspace(
                                 vm = vm,
@@ -206,6 +219,16 @@ fun ChosenPlayerAppRoot(
         if (state.showSplash) {
             LaunchSplashScreen(onFinished = { vm.dismissSplash() })
         }
+    }
+
+    // Phone QR Server Pairing Dialog (v2.2)
+    if (state.showQrPairingDialog) {
+        QrPairingDialog(
+            pairingUrl = state.qrPairingUrl,
+            statusMessage = state.qrPairingMessage,
+            lang = lang,
+            onDismiss = { vm.closeQrPairingDialog() }
+        )
     }
 
     // Themes Selector Dialog
@@ -395,6 +418,9 @@ private fun NavigationSidebar(
     recordingsCount: Int,
     isRecording: Boolean,
     compact: Boolean,
+    expanded: Boolean,
+    onFocusStateChanged: (Boolean) -> Unit,
+    onTogglePin: () -> Unit,
     onSelectSection: (MainSection) -> Unit
 ) {
     val lang = state.language
@@ -404,92 +430,151 @@ private fun NavigationSidebar(
     val radioCount = activeSrv?.radioChannels?.size ?: 0
     val updateBadge = if (state.updateInfo?.hasUpdate == true) "NEW" else null
 
+    var clockText by remember { mutableStateOf(SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())) }
+    LaunchedEffect(Unit) {
+        val fmt = SimpleDateFormat("HH:mm", Locale.getDefault())
+        while (true) {
+            clockText = fmt.format(Date())
+            delay(15_000)
+        }
+    }
+
+    val isCollapsed = !expanded
+    val targetWidth = when {
+        isCollapsed -> 64.dp
+        compact -> 162.dp
+        else -> 212.dp
+    }
+    val animWidth by animateDpAsState(targetValue = targetWidth, label = "sidebarWidth")
+
     Column(
         modifier = Modifier
-            .width(if (compact) 156.dp else 218.dp)
+            .width(animWidth)
             .fillMaxHeight()
             .background(NavyDeep)
             .border(1.dp, NavyBorder.copy(alpha = 0.75f))
-            .padding(horizontal = 10.dp, vertical = 12.dp)
+            .onFocusChanged { onFocusStateChanged(it.hasFocus) }
+            .padding(horizontal = if (isCollapsed) 6.dp else 10.dp, vertical = 10.dp)
             .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 6.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Image(
-                painter = painterResource(id = R.drawable.chosen_logo),
-                contentDescription = "Chosen Player",
-                modifier = Modifier.size(38.dp)
-            )
-            Column {
-                Text(
-                    text = "CHOSEN",
-                    color = Color.White,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Black,
-                    letterSpacing = 1.sp
+        if (isCollapsed) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Image(
+                    painter = painterResource(id = R.drawable.chosen_logo),
+                    contentDescription = "Chosen Player",
+                    modifier = Modifier.size(30.dp)
                 )
                 Text(
-                    text = "THE CORONATION",
-                    color = RoyalGold,
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.2.sp
+                    text = clockText,
+                    color = TextMuted,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Image(
+                        painter = painterResource(id = R.drawable.chosen_logo),
+                        contentDescription = "Chosen Player",
+                        modifier = Modifier.size(32.dp)
+                    )
+                    Column {
+                        Text(
+                            text = "CHOSEN",
+                            color = Color.White,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Black,
+                            letterSpacing = 0.8.sp
+                        )
+                        Text(
+                            text = "v${BuildConfig.VERSION_NAME}",
+                            color = RoyalGold,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+                Text(
+                    text = clockText,
+                    color = TextSecondary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold
                 )
             }
         }
 
-        Spacer(modifier = Modifier.height(6.dp))
+        Spacer(modifier = Modifier.height(4.dp))
 
-        // Dedicated Search button (first item below THE CORONATION, above Live TV — keyboard NEVER pops up on focus!)
+        TvNavRailButton(
+            label = Loc.t("Home", lang),
+            icon = Icons.Default.Home,
+            selected = state.section == MainSection.HOME,
+            collapsed = isCollapsed,
+            onClick = { onSelectSection(MainSection.HOME) }
+        )
         TvNavRailButton(
             label = Loc.t("Search", lang),
             icon = Icons.Default.Search,
             selected = state.section == MainSection.SEARCH,
+            collapsed = isCollapsed,
             onClick = { onSelectSection(MainSection.SEARCH) }
         )
-
         TvNavRailButton(
             label = Loc.t("Live TV", lang),
             icon = Icons.Default.LiveTv,
             selected = state.section == MainSection.LIVE_TV,
+            collapsed = isCollapsed,
             onClick = { onSelectSection(MainSection.LIVE_TV) }
         )
         TvNavRailButton(
             label = Loc.t("EPG Guide", lang),
             icon = Icons.Default.CalendarMonth,
             selected = state.section == MainSection.EPG_GRID,
+            collapsed = isCollapsed,
             onClick = { onSelectSection(MainSection.EPG_GRID) }
         )
         TvNavRailButton(
             label = Loc.t("Live Sports", lang),
             icon = Icons.Default.SportsSoccer,
             selected = state.section == MainSection.LIVE_SPORTS,
+            collapsed = isCollapsed,
             onClick = { onSelectSection(MainSection.LIVE_SPORTS) }
         )
         TvNavRailButton(
             label = Loc.t("VOD", lang),
             icon = Icons.Default.Movie,
             selected = state.section == MainSection.VOD,
+            collapsed = isCollapsed,
             onClick = { onSelectSection(MainSection.VOD) }
         )
         TvNavRailButton(
             label = Loc.t("Series", lang),
             icon = Icons.Default.Tv,
             selected = state.section == MainSection.SERIES,
+            collapsed = isCollapsed,
             onClick = { onSelectSection(MainSection.SERIES) }
         )
-        // Fix #4: Radio section right in the left sidebar!
         TvNavRailButton(
             label = Loc.t("Radio", lang),
             icon = Icons.Default.Radio,
             selected = state.section == MainSection.RADIO,
             badge = radioCount.takeIf { it > 0 }?.toString(),
+            collapsed = isCollapsed,
             onClick = { onSelectSection(MainSection.RADIO) }
         )
         TvNavRailButton(
@@ -497,6 +582,7 @@ private fun NavigationSidebar(
             icon = Icons.Default.Star,
             selected = state.section == MainSection.FAVORITES,
             badge = state.favorites.size.takeIf { it > 0 }?.toString(),
+            collapsed = isCollapsed,
             onClick = { onSelectSection(MainSection.FAVORITES) }
         )
         TvNavRailButton(
@@ -504,6 +590,7 @@ private fun NavigationSidebar(
             icon = Icons.Default.History,
             selected = state.section == MainSection.HISTORY,
             badge = state.recentChannelKeys.size.takeIf { it > 0 }?.toString(),
+            collapsed = isCollapsed,
             onClick = { onSelectSection(MainSection.HISTORY) }
         )
         TvNavRailButton(
@@ -511,6 +598,7 @@ private fun NavigationSidebar(
             icon = Icons.Default.FiberManualRecord,
             selected = state.section == MainSection.RECORDINGS,
             badge = if (isRecording) "REC" else recordingsCount.takeIf { it > 0 }?.toString(),
+            collapsed = isCollapsed,
             onClick = { onSelectSection(MainSection.RECORDINGS) }
         )
         TvNavRailButton(
@@ -518,26 +606,28 @@ private fun NavigationSidebar(
             icon = Icons.Default.Dns,
             selected = state.section == MainSection.SERVERS,
             badge = "$onlineCount/${state.servers.size}",
+            collapsed = isCollapsed,
             onClick = { onSelectSection(MainSection.SERVERS) }
         )
 
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(6.dp))
         HorizontalDivider(color = NavyBorder.copy(alpha = 0.7f))
         Spacer(modifier = Modifier.height(4.dp))
 
+        TvNavRailButton(
+            label = if (state.sidebarPinned) Loc.t("Pinned", lang) else Loc.t("Pin Sidebar", lang),
+            icon = Icons.Default.PushPin,
+            selected = state.sidebarPinned,
+            collapsed = isCollapsed,
+            onClick = onTogglePin
+        )
         TvNavRailButton(
             label = Loc.t("Settings", lang),
             icon = Icons.Default.Settings,
             selected = state.section == MainSection.SETTINGS,
             badge = updateBadge,
+            collapsed = isCollapsed,
             onClick = { onSelectSection(MainSection.SETTINGS) }
-        )
-
-        Text(
-            text = "Android TV · v${BuildConfig.VERSION_NAME}",
-            color = TextMuted,
-            fontSize = 10.sp,
-            modifier = Modifier.padding(start = 10.dp, top = 4.dp)
         )
     }
 }
@@ -605,6 +695,339 @@ private fun TopHeaderStrip(
                 accentColor = NavySurface,
                 onClick = onToggleLanguage
             )
+        }
+    }
+}
+
+// ==================== 0A. CINEMATIC HOME HUB WORKSPACE (v2.2) ====================
+
+private val CLEAN_YEAR_REGEX = Regex("\\b((?:19|20)\\d{2})\\b")
+
+private fun formatCleanYear(raw: String): String {
+    if (raw.isBlank()) return ""
+    return CLEAN_YEAR_REGEX.find(raw)?.groupValues?.getOrNull(1).orEmpty()
+}
+
+private fun formatCleanRating(raw: String): String {
+    val s = raw.trim()
+    if (s.isEmpty() || s.equals("N/A", true) || s == "0" || s == "0.0") return ""
+    val num = s.toDoubleOrNull()
+    if (num != null) {
+        if (num <= 0.0 || num > 10.0) return ""
+        return String.format(Locale.US, "%.1f", num)
+    }
+    return if (s.length <= 4) s else ""
+}
+
+@Composable
+private fun HomeWorkspace(
+    vm: AppViewModel,
+    state: AppUiState
+) {
+    val lang = state.language
+    val connectedServers = state.servers.filter { it.connected }
+    val totalChannels = connectedServers.sumOf { it.liveChannels.size }
+    val allChannelsByKey = remember(state.servers) {
+        val map = LinkedHashMap<String, Pair<RuntimeServerState, ChannelItem>>()
+        state.servers.filter { it.connected }.forEach { srv ->
+            srv.liveChannels.forEach { ch ->
+                if (!map.containsKey(ch.uniqueKey)) map[ch.uniqueKey] = srv to ch
+            }
+        }
+        map
+    }
+    val timeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
+
+    val continueItems = remember(state.watchProgress) {
+        state.watchProgress.values
+            .filter { it.positionMs > 15_000L && it.progressFraction < 0.90f }
+            .sortedByDescending { it.updatedAtMs }
+            .take(12)
+    }
+    val recentChannels = remember(state.recentChannelKeys, allChannelsByKey) {
+        state.recentChannelKeys.mapNotNull { allChannelsByKey[it] }.take(14)
+    }
+    val favChannels = remember(state.favorites, allChannelsByKey) {
+        state.favorites.mapNotNull { allChannelsByKey[it] }.take(14)
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+        contentPadding = PaddingValues(bottom = 20.dp)
+    ) {
+        item(key = "home_hero") {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(
+                        Brush.horizontalGradient(listOf(NavySurface, NavyPanel, NavyDeep)),
+                        RoundedCornerShape(18.dp)
+                    )
+                    .border(1.5.dp, RoyalGold.copy(alpha = 0.55f), RoundedCornerShape(18.dp))
+                    .padding(horizontal = 22.dp, vertical = 18.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(18.dp)
+            ) {
+                Image(
+                    painter = painterResource(id = R.drawable.chosen_logo),
+                    contentDescription = "Chosen Player",
+                    modifier = Modifier.size(72.dp)
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "CHOSEN PLAYER  ·  ${Loc.t("Your Cinema Hub", lang)}",
+                        color = Color.White,
+                        fontSize = 21.sp,
+                        fontWeight = FontWeight.Black
+                    )
+                    Text(
+                        text = if (connectedServers.isNotEmpty()) {
+                            "${connectedServers.size}/${state.servers.size} ${Loc.t("Online", lang)}  ·  $totalChannels ${Loc.t("Channels", lang)}  ·  ${state.epgStatus}"
+                        } else {
+                            Loc.t("Connect a server to populate your library", lang)
+                        },
+                        color = RoyalGoldLight,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Row(
+                        modifier = Modifier.padding(top = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        if (connectedServers.isNotEmpty()) {
+                            TvActionButton(
+                                text = Loc.t("Resume Last", lang),
+                                icon = Icons.Default.PlayArrow,
+                                accentColor = RoyalGold,
+                                contentColor = NavyDeep,
+                                onClick = { vm.resumeLastRecentChannel() }
+                            )
+                            TvActionButton(
+                                text = Loc.t("Live TV", lang),
+                                icon = Icons.Default.LiveTv,
+                                accentColor = TurqAccent,
+                                onClick = { vm.setSection(MainSection.LIVE_TV) }
+                            )
+                        } else if (state.servers.isNotEmpty()) {
+                            TvActionButton(
+                                text = Loc.t("Connect All", lang),
+                                icon = Icons.Default.Link,
+                                accentColor = RoyalGold,
+                                contentColor = NavyDeep,
+                                onClick = { vm.connectAllServers() }
+                            )
+                        }
+                        TvActionButton(
+                            text = Loc.t("Add via Phone QR", lang),
+                            icon = Icons.Default.QrCode2,
+                            accentColor = NavySurface,
+                            onClick = { vm.openQrPairingDialog() }
+                        )
+                        TvActionButton(
+                            text = Loc.t("Servers", lang),
+                            icon = Icons.Default.Dns,
+                            accentColor = NavySurface,
+                            onClick = { vm.setSection(MainSection.SERVERS) }
+                        )
+                    }
+                }
+            }
+        }
+
+        if (continueItems.isNotEmpty()) {
+            item(key = "home_cw") {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "▶ ${Loc.t("Continue Watching", lang)}",
+                        color = Color.White,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        itemsIndexed(continueItems, key = { idx, e -> "hcw_${idx}_${e.mediaKey}" }) { _, entry ->
+                            TvFocusCard(
+                                onClick = {
+                                    if (entry.mediaType == "vod") vm.resumeVodFromEntry(entry)
+                                    else vm.setSection(MainSection.SERIES)
+                                },
+                                modifier = Modifier.width(228.dp)
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = if (entry.mediaType == "episode") "📺 ${Loc.t("Series", lang)}" else "🎬 ${Loc.t("VOD", lang)}",
+                                        color = RoyalGoldLight,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.ExtraBold
+                                    )
+                                    Text(
+                                        text = entry.title,
+                                        color = Color.White,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    LinearProgressIndicator(
+                                        progress = { entry.progressFraction },
+                                        color = RoyalGold,
+                                        trackColor = NavyDeep,
+                                        modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(3.dp))
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (recentChannels.isNotEmpty()) {
+            item(key = "home_recent") {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "🕒 ${Loc.t("Recent Channels", lang)}",
+                        color = Color.White,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        itemsIndexed(recentChannels, key = { idx, p -> "hrec_${idx}_${p.second.uniqueKey}" }) { _, (srv, ch) ->
+                            val epg = remember(ch.uniqueKey, state.epgRevision) {
+                                vm.epgEngine.resolve(srv.profile.epgOffsetMinutes, ch)
+                            }
+                            val nowCheck = System.currentTimeMillis() - epg.effectiveOffset(srv.profile.epgOffsetMinutes) * 60_000L
+                            val nowProg = epg.programs.firstOrNull { it.isLiveAt(nowCheck) }
+                            TvFocusCard(
+                                onClick = {
+                                    vm.setSection(MainSection.LIVE_TV)
+                                    vm.playChannel(ch, goFullscreen = false)
+                                },
+                                modifier = Modifier.width(235.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    if (ch.logoUrl.isNotBlank()) {
+                                        AsyncImage(
+                                            model = ch.logoUrl,
+                                            contentDescription = null,
+                                            contentScale = ContentScale.Fit,
+                                            modifier = Modifier.size(40.dp).clip(RoundedCornerShape(8.dp)).background(NavyDeep)
+                                        )
+                                    }
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(ch.name, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(
+                                            text = nowProg?.let { "${timeFmt.format(Date(it.startUtcMs))} · ${it.title}" } ?: srv.profile.name,
+                                            color = TurqBright,
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (favChannels.isNotEmpty()) {
+            item(key = "home_favs") {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "★ ${Loc.t("Favorite Channels", lang)}",
+                        color = Color.White,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        itemsIndexed(favChannels, key = { idx, p -> "hfav_${idx}_${p.second.uniqueKey}" }) { _, (srv, ch) ->
+                            val epg = remember(ch.uniqueKey, state.epgRevision) {
+                                vm.epgEngine.resolve(srv.profile.epgOffsetMinutes, ch)
+                            }
+                            val nowCheck = System.currentTimeMillis() - epg.effectiveOffset(srv.profile.epgOffsetMinutes) * 60_000L
+                            val nowProg = epg.programs.firstOrNull { it.isLiveAt(nowCheck) }
+                            TvFocusCard(
+                                onClick = {
+                                    vm.setSection(MainSection.LIVE_TV)
+                                    vm.playChannel(ch, goFullscreen = false)
+                                },
+                                modifier = Modifier.width(235.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    if (ch.logoUrl.isNotBlank()) {
+                                        AsyncImage(
+                                            model = ch.logoUrl,
+                                            contentDescription = null,
+                                            contentScale = ContentScale.Fit,
+                                            modifier = Modifier.size(40.dp).clip(RoundedCornerShape(8.dp)).background(NavyDeep)
+                                        )
+                                    }
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text("★ ${ch.name}", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(
+                                            text = nowProg?.title ?: ch.categoryName.ifBlank { srv.profile.name },
+                                            color = RoyalGoldLight,
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (state.watchlist.isNotEmpty()) {
+            item(key = "home_watchlist") {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "🔖 ${Loc.t("Watchlist", lang)}",
+                        color = Color.White,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        itemsIndexed(state.watchlist.take(14), key = { idx, w -> "hwl_${idx}_${w.mediaKey}" }) { _, wl ->
+                            TvFocusCard(
+                                onClick = {
+                                    if (wl.mediaType == "series") vm.openWatchlistSeries(wl)
+                                    else vm.openWatchlistVod(wl)
+                                },
+                                modifier = Modifier.width(210.dp)
+                            ) {
+                                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(
+                                        text = if (wl.mediaType == "series") "📺 ${Loc.t("Series", lang)}" else "🎬 ${Loc.t("VOD", lang)}",
+                                        color = TurqBright,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(wl.title, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -943,37 +1366,65 @@ private fun LiveTvWorkspace(
     }
 
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (connectedServers.size > 1 || state.liveSearchQuery.isNotEmpty()) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                if (connectedServers.size > 1) {
-                    LazyRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier.weight(1f, fill = false)
-                    ) {
-                        itemsIndexed(connectedServers, key = { idx, s -> "${idx}_${s.profile.id}" }) { _, srv ->
-                            TvActionButton(
-                                text = srv.profile.name,
-                                accentColor = if (srv.profile.id == activeServer.profile.id) TurqAccent else NavySurface,
-                                onClick = { vm.selectActiveServer(srv.profile.id) }
-                            )
-                        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (connectedServers.size > 1) {
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f, fill = false)
+                ) {
+                    itemsIndexed(connectedServers, key = { idx, s -> "${idx}_${s.profile.id}" }) { _, srv ->
+                        TvActionButton(
+                            text = srv.profile.name,
+                            accentColor = if (srv.profile.id == activeServer.profile.id) TurqAccent else NavySurface,
+                            onClick = { vm.selectActiveServer(srv.profile.id) }
+                        )
                     }
                 }
-                if (state.liveSearchQuery.isNotEmpty()) {
-                    Text(
-                        text = "🔍 \"${state.liveSearchQuery.trim()}\" (${channels.size})",
-                        color = RoyalGoldLight,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+            } else {
+                Spacer(modifier = Modifier.weight(1f))
             }
+            if (state.liveSearchQuery.isNotEmpty()) {
+                Text(
+                    text = "🔍 \"${state.liveSearchQuery.trim()}\" (${channels.size})",
+                    color = RoyalGoldLight,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            if (!isCompact) {
+                if (state.liveWideEpgMode) {
+                    TvActionButton(text = "‹", accentColor = NavySurface, onClick = { vm.shiftInlineEpgHours(-1) })
+                    TvActionButton(text = Loc.t("Now", lang), accentColor = NavySurface, onClick = { vm.resetInlineEpgHours() })
+                    TvActionButton(text = "›", accentColor = NavySurface, onClick = { vm.shiftInlineEpgHours(1) })
+                }
+                TvActionButton(
+                    text = if (state.liveWideEpgMode) Loc.t("Classic View", lang) else Loc.t("4.5h EPG", lang),
+                    icon = if (state.liveWideEpgMode) Icons.Default.ViewList else Icons.Default.GridView,
+                    accentColor = if (state.liveWideEpgMode) NavySurface else TurqAccent,
+                    onClick = { vm.toggleLiveWideEpgMode() }
+                )
+            }
+        }
+
+        if (!isCompact && state.liveWideEpgMode) {
+            VesperLiveTvWideWorkspace(
+                vm = vm,
+                state = state,
+                activeServer = activeServer,
+                channels = channels,
+                recState = recState,
+                catListState = catListState,
+                channelListState = channelListState,
+                selectedChannelFocus = selectedChannelFocus,
+                onPreviewBoundsChanged = onPreviewBoundsChanged
+            )
+            return@Column
         }
 
         Row(
@@ -1425,6 +1876,419 @@ private fun LiveTvWorkspace(
                                                 fontSize = 12.sp,
                                                 lineHeight = 18.sp
                                             )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ColumnScope.VesperLiveTvWideWorkspace(
+    vm: AppViewModel,
+    state: AppUiState,
+    activeServer: RuntimeServerState,
+    channels: List<ChannelItem>,
+    recState: ActiveRecordingState,
+    catListState: LazyListState,
+    channelListState: LazyListState,
+    selectedChannelFocus: FocusRequester,
+    onPreviewBoundsChanged: (Rect?) -> Unit
+) {
+    val lang = state.language
+    val timeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
+    var catColumnFocused by remember { mutableStateOf(false) }
+    val catWidth by animateDpAsState(targetValue = if (catColumnFocused) 186.dp else 46.dp, label = "liveCatWidth")
+
+    val sel = state.selectedChannel ?: channels.firstOrNull()
+    val selEpg = remember(sel?.uniqueKey, state.epgRevision) {
+        sel?.let { vm.epgEngine.resolve(activeServer.profile.epgOffsetMinutes, it) }
+    }
+    val checkMs = System.currentTimeMillis() - (selEpg?.effectiveOffset(activeServer.profile.epgOffsetMinutes) ?: 0) * 60_000L
+    val curProg = selEpg?.programs?.firstOrNull { it.isLiveAt(checkMs) }
+    val nextProg = selEpg?.programs?.firstOrNull { it.startUtcMs > checkMs }
+
+    val nowMs = System.currentTimeMillis()
+    val windowStartMs = remember(state.inlineEpgOffsetHours, nowMs / 60_000L) {
+        val halfHour = 30L * 60_000L
+        ((nowMs / halfHour) * halfHour) + state.inlineEpgOffsetHours * 3_600_000L
+    }
+    val windowDurationMs = 270L * 60_000L // 4.5 hours (9 x 30-min slots)
+    val windowEndMs = windowStartMs + windowDurationMs
+
+    // TOP HALF (~43%): 16:9 Live Preview + Clean VesperTV Program Details Card
+    Row(
+        modifier = Modifier
+            .weight(0.43f)
+            .fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .weight(0.55f)
+                .fillMaxHeight()
+                .clip(RoundedCornerShape(14.dp))
+                .background(Color.Black)
+                .border(1.5.dp, RoyalGold.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
+                .onGloballyPositioned { coords ->
+                    onPreviewBoundsChanged(coords.boundsInRoot())
+                }
+        )
+
+        Column(
+            modifier = Modifier
+                .weight(0.45f)
+                .fillMaxHeight()
+                .background(NavyPanel, RoundedCornerShape(14.dp))
+                .border(1.dp, NavyBorder.copy(alpha = 0.75f), RoundedCornerShape(14.dp))
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            if (sel != null) {
+                Text(
+                    text = curProg?.title ?: sel.name,
+                    color = Color.White,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Black,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (curProg != null) {
+                            "${sel.name}  ·  ${timeFmt.format(Date(curProg.startUtcMs))}–${timeFmt.format(Date(curProg.endUtcMs))}"
+                        } else {
+                            sel.name
+                        },
+                        color = RoyalGoldLight,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (curProg != null) {
+                        Text(
+                            text = "${curProg.remainingMinutesAt(checkMs)} ${Loc.t("min left", lang)}",
+                            color = TurqBright,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+                if (curProg != null) {
+                    LinearProgressIndicator(
+                        progress = { curProg.progressAt(checkMs) },
+                        color = DangerRed,
+                        trackColor = NavyDeep,
+                        modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(3.dp))
+                    )
+                }
+                Text(
+                    text = curProg?.description?.takeIf { it.isNotBlank() }
+                        ?: nextProg?.let { "${Loc.t("Up Next", lang)}: ${timeFmt.format(Date(it.startUtcMs))} · ${it.title}" }
+                        ?: Loc.t("Click OK again for Fullscreen", lang),
+                    color = TextSecondary,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    TvActionButton(
+                        text = Loc.t("Watch Fullscreen", lang),
+                        icon = Icons.Default.Fullscreen,
+                        accentColor = RoyalGold,
+                        contentColor = NavyDeep,
+                        onClick = {
+                            if (state.previewingChannelKey == sel.uniqueKey) vm.setFullscreen(true)
+                            else vm.playChannel(sel, goFullscreen = true)
+                        }
+                    )
+                    TvActionButton(
+                        text = "↺",
+                        accentColor = if (sel.hasArchive) TurqAccent else NavySurface,
+                        onClick = { vm.openCatchupForChannel(sel) }
+                    )
+                    val isRecSel = recState.isRecording && recState.channelKey == sel.uniqueKey
+                    TvActionButton(
+                        text = if (isRecSel) "⏹" else "⏺",
+                        accentColor = if (isRecSel) DangerRed else Color(0xFFB91C1C),
+                        onClick = { vm.toggleRecordChannel(sel) }
+                    )
+                    TvActionButton(
+                        text = if (sel.uniqueKey in state.favorites) "★" else "☆",
+                        accentColor = NavySurface,
+                        onClick = { vm.toggleFavorite(sel) }
+                    )
+                }
+            } else {
+                Text(Loc.t("No channels found", lang), color = TextMuted, fontSize = 14.sp)
+            }
+        }
+    }
+
+    // BOTTOM HALF (~57%): Collapsible Categories Column + Wide 4.5-Hour EPG Timeline Grid!
+    Row(
+        modifier = Modifier
+            .weight(0.57f)
+            .fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        LazyColumn(
+            state = catListState,
+            modifier = Modifier
+                .width(catWidth)
+                .fillMaxHeight()
+                .background(NavyPanel, RoundedCornerShape(12.dp))
+                .border(1.dp, NavyBorder.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
+                .onFocusChanged { catColumnFocused = it.hasFocus }
+                .padding(6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            item(key = "wcat_all") {
+                TvFocusCardStateful(
+                    onClick = { vm.selectCategory("*") },
+                    onFocused = { vm.onCategoryFocused("*") },
+                    selected = state.selectedCategoryId == "*" && state.liveSearchQuery.isBlank(),
+                    modifier = Modifier.fillMaxWidth()
+                ) { focused ->
+                    if (!catColumnFocused) {
+                        Box(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                            Icon(Icons.Default.GridView, contentDescription = null, tint = RoyalGold, modifier = Modifier.size(16.dp))
+                        }
+                    } else {
+                        TvMarqueeText(
+                            text = "${Loc.t("All Categories", lang)} (${activeServer.liveChannels.size})",
+                            isFocused = focused,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp)
+                        )
+                    }
+                }
+            }
+            itemsIndexed(state.customGroups, key = { idx, g -> "wcg_${idx}_${g.id}" }) { _, grp ->
+                val cid = "custom:${grp.id}"
+                TvFocusCardStateful(
+                    onClick = { vm.selectCategory(cid) },
+                    onFocused = { vm.onCategoryFocused(cid) },
+                    selected = state.selectedCategoryId == cid && state.liveSearchQuery.isBlank(),
+                    modifier = Modifier.fillMaxWidth()
+                ) { focused ->
+                    if (!catColumnFocused) {
+                        Box(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                            Icon(Icons.Default.Star, contentDescription = null, tint = RoyalGoldLight, modifier = Modifier.size(16.dp))
+                        }
+                    } else {
+                        TvMarqueeText(
+                            text = "★ ${grp.name}",
+                            isFocused = focused,
+                            color = RoyalGoldLight,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp)
+                        )
+                    }
+                }
+            }
+            val visibleLiveCats = activeServer.liveCategories.filter { "${activeServer.profile.id}|${it.id}" !in state.hiddenCategories }
+            itemsIndexed(visibleLiveCats, key = { idx, c -> "wcat_${idx}_${c.id}" }) { _, cat ->
+                TvFocusCardStateful(
+                    onClick = { vm.selectCategory(cat.id) },
+                    onFocused = { vm.onCategoryFocused(cat.id) },
+                    selected = state.selectedCategoryId == cat.id && state.liveSearchQuery.isBlank(),
+                    modifier = Modifier.fillMaxWidth()
+                ) { focused ->
+                    if (!catColumnFocused) {
+                        Box(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                            Icon(Icons.Default.ViewList, contentDescription = null, tint = TextMuted, modifier = Modifier.size(16.dp))
+                        }
+                    } else {
+                        TvMarqueeText(
+                            text = cat.name,
+                            isFocused = focused,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        // Right: Wide 4.5-Hour EPG Channel Rows
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight()
+                .background(NavyPanel, RoundedCornerShape(12.dp))
+                .border(1.dp, NavyBorder.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
+                .padding(8.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(NavyDeep, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "${channels.size} ${Loc.t("Channels", lang)}",
+                    color = RoyalGoldLight,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    modifier = Modifier.width(210.dp)
+                )
+                Row(modifier = Modifier.weight(1f)) {
+                    for (slot in 0 until 9) {
+                        Text(
+                            text = timeFmt.format(Date(windowStartMs + slot * 30L * 60_000L)),
+                            color = TextMuted,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+
+            if (channels.isEmpty()) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(Loc.t("No channels found", lang), color = TextMuted)
+                }
+            } else {
+                val targetFocusKey = state.selectedChannel?.uniqueKey ?: channels.first().uniqueKey
+                LazyColumn(
+                    state = channelListState,
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    itemsIndexed(channels, key = { idx, ch -> "wch_${idx}_${ch.uniqueKey}" }) { idx, ch ->
+                        val isPreviewing = state.previewingChannelKey == ch.uniqueKey
+                        val isSelected = state.selectedChannel?.uniqueKey == ch.uniqueKey
+                        val epg = remember(ch.uniqueKey, state.epgRevision) {
+                            vm.epgEngine.resolve(activeServer.profile.epgOffsetMinutes, ch)
+                        }
+                        val effOffsetMs = epg.effectiveOffset(activeServer.profile.epgOffsetMinutes) * 60_000L
+                        val rowProgs = remember(epg, windowStartMs) {
+                            epg.programs.filter { p ->
+                                (p.endUtcMs + effOffsetMs) > windowStartMs && (p.startUtcMs + effOffsetMs) < windowEndMs
+                            }.take(8)
+                        }
+
+                        val cardMod = if (ch.uniqueKey == targetFocusKey) {
+                            Modifier.fillMaxWidth().focusRequester(selectedChannelFocus)
+                        } else {
+                            Modifier.fillMaxWidth()
+                        }
+
+                        TvFocusCardStateful(
+                            onClick = { vm.onChannelClickedInLiveList(ch, false) },
+                            onLongClick = { vm.openChannelContextMenu(ch) },
+                            onFocused = { vm.onChannelFocused(ch) },
+                            selected = isPreviewing || isSelected,
+                            focusedScale = 1.01f,
+                            modifier = cardMod
+                        ) { focused ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(44.dp)
+                                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.width(204.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = "${idx + 1}",
+                                        color = if (isPreviewing) RoyalGold else TextMuted,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.width(26.dp)
+                                    )
+                                    if (ch.logoUrl.isNotBlank()) {
+                                        AsyncImage(
+                                            model = ch.logoUrl,
+                                            contentDescription = null,
+                                            contentScale = ContentScale.Fit,
+                                            modifier = Modifier.size(30.dp).clip(RoundedCornerShape(5.dp)).background(NavyDeep)
+                                        )
+                                    }
+                                    TvMarqueeText(
+                                        text = (if (isPreviewing) "▶ " else "") + ch.name,
+                                        isFocused = focused,
+                                        color = if (isPreviewing || focused) Color.White else TextPrimary,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+
+                                Row(
+                                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    if (rowProgs.isEmpty()) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .background(NavyDeep.copy(alpha = 0.7f), RoundedCornerShape(6.dp))
+                                                .padding(horizontal = 8.dp),
+                                            contentAlignment = Alignment.CenterStart
+                                        ) {
+                                            Text(Loc.t("No guide data", lang), color = TextMuted, fontSize = 11.sp, maxLines = 1)
+                                        }
+                                    } else {
+                                        rowProgs.forEach { prog ->
+                                            val sMs = (prog.startUtcMs + effOffsetMs).coerceIn(windowStartMs, windowEndMs)
+                                            val eMs = (prog.endUtcMs + effOffsetMs).coerceIn(windowStartMs, windowEndMs)
+                                            val weight = ((eMs - sMs).toFloat() / windowDurationMs.toFloat()).coerceAtLeast(0.08f)
+                                            val isLive = (prog.startUtcMs + effOffsetMs) <= nowMs && (prog.endUtcMs + effOffsetMs) > nowMs
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(weight)
+                                                    .fillMaxHeight()
+                                                    .background(
+                                                        if (isLive) SelectedBg else NavyDeep.copy(alpha = 0.85f),
+                                                        RoundedCornerShape(6.dp)
+                                                    )
+                                                    .border(
+                                                        1.dp,
+                                                        if (isLive) RoyalGold.copy(alpha = 0.7f) else NavyBorder.copy(alpha = 0.55f),
+                                                        RoundedCornerShape(6.dp)
+                                                    )
+                                                    .padding(horizontal = 6.dp),
+                                                contentAlignment = Alignment.CenterStart
+                                            ) {
+                                                Text(
+                                                    text = prog.title,
+                                                    color = if (isLive) Color.White else TextSecondary,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = if (isLive) FontWeight.Bold else FontWeight.Normal,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -1889,14 +2753,29 @@ private fun VodWorkspace(vm: AppViewModel, state: AppUiState) {
             } else if (state.vodItems.isEmpty()) {
                 Text(Loc.t("No movies available on this server", lang), color = TextMuted, modifier = Modifier.align(Alignment.Center))
             } else {
+                val vodGridState = rememberLazyGridState()
+                val nearBottom by remember(state.vodItems.size) {
+                    derivedStateOf {
+                        val lastIdx = vodGridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                        state.vodItems.isNotEmpty() && lastIdx >= state.vodItems.size - 8
+                    }
+                }
+                LaunchedEffect(nearBottom, state.vodHasMore, state.vodLoadingMore) {
+                    if (nearBottom && state.vodHasMore && !state.vodLoadingMore) {
+                        vm.loadMoreVod()
+                    }
+                }
                 LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = 156.dp),
+                    state = vodGridState,
+                    columns = GridCells.Adaptive(minSize = 152.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
                     itemsIndexed(state.vodItems, key = { idx, m -> "${idx}_${m.uniqueKey}" }) { _, movie ->
                         val selected = state.selectedVod?.uniqueKey == movie.uniqueKey
+                        val cleanYear = formatCleanYear(movie.year)
+                        val cleanRating = formatCleanRating(movie.rating)
                         TvFocusCard(
                             onClick = { vm.openVodDetails(movie) },
                             onFocused = { vm.selectVod(movie) },
@@ -1904,16 +2783,59 @@ private fun VodWorkspace(vm: AppViewModel, state: AppUiState) {
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Column {
-                                AsyncImage(
-                                    model = movie.posterUrl,
-                                    contentDescription = movie.name,
-                                    contentScale = ContentScale.Crop,
+                                Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .height(190.dp)
                                         .background(NavyDeep)
-                                )
-                                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                ) {
+                                    AsyncImage(
+                                        model = movie.posterUrl,
+                                        contentDescription = movie.name,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                    if (cleanYear.isNotEmpty()) {
+                                        Text(
+                                            text = cleanYear,
+                                            color = Color.White,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier
+                                                .align(Alignment.TopStart)
+                                                .padding(6.dp)
+                                                .background(Color.Black.copy(alpha = 0.72f), RoundedCornerShape(6.dp))
+                                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                    if (cleanRating.isNotEmpty()) {
+                                        Text(
+                                            text = "★ $cleanRating",
+                                            color = RoyalGoldLight,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .padding(6.dp)
+                                                .background(Color.Black.copy(alpha = 0.75f), RoundedCornerShape(6.dp))
+                                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                    if (movie.isSeries) {
+                                        Text(
+                                            text = Loc.t("Series", lang),
+                                            color = Color.White,
+                                            fontSize = 9.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            modifier = Modifier
+                                                .align(Alignment.BottomStart)
+                                                .padding(6.dp)
+                                                .background(TurqAccent.copy(alpha = 0.9f), RoundedCornerShape(5.dp))
+                                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     Text(
                                         text = movie.name,
                                         color = Color.White,
@@ -1922,9 +2844,27 @@ private fun VodWorkspace(vm: AppViewModel, state: AppUiState) {
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis
                                     )
-                                    if (movie.rating.isNotBlank()) {
-                                        Text("★ ${movie.rating}", color = RoyalGold, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+                    if (state.vodHasMore || state.vodLoadingMore) {
+                        item(key = "vod_load_more", span = { GridItemSpan(maxLineSpan) }) {
+                            Box(
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (state.vodLoadingMore) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        CircularProgressIndicator(color = RoyalGold, modifier = Modifier.size(20.dp), strokeWidth = 2.2.dp)
+                                        Text(Loc.t("Loading more...", lang), color = RoyalGoldLight, fontSize = 13.sp)
                                     }
+                                } else {
+                                    TvActionButton(
+                                        text = "${Loc.t("Load More", lang)} (${state.vodItems.size}+)",
+                                        accentColor = NavySurface,
+                                        onClick = { vm.loadMoreVod() }
+                                    )
                                 }
                             }
                         }
@@ -2100,30 +3040,75 @@ private fun SeriesWorkspace(vm: AppViewModel, state: AppUiState) {
             } else if (state.seriesItems.isEmpty()) {
                 Text(Loc.t("No series available on this server", lang), color = TextMuted, modifier = Modifier.align(Alignment.Center))
             } else {
+                val seriesGridState = rememberLazyGridState()
+                val nearBottom by remember(state.seriesItems.size) {
+                    derivedStateOf {
+                        val lastIdx = seriesGridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                        state.seriesItems.isNotEmpty() && lastIdx >= state.seriesItems.size - 8
+                    }
+                }
+                LaunchedEffect(nearBottom, state.seriesHasMore, state.seriesLoadingMore) {
+                    if (nearBottom && state.seriesHasMore && !state.seriesLoadingMore) {
+                        vm.loadMoreSeries()
+                    }
+                }
                 LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = 156.dp),
+                    state = seriesGridState,
+                    columns = GridCells.Adaptive(minSize = 152.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
                     itemsIndexed(state.seriesItems, key = { idx, s -> "${idx}_${s.uniqueKey}" }) { _, series ->
                         val selected = state.selectedSeries?.uniqueKey == series.uniqueKey
+                        val cleanYear = formatCleanYear(series.year)
+                        val cleanRating = formatCleanRating(series.rating)
                         TvFocusCard(
                             onClick = { vm.openSeriesDetails(series) },
                             selected = selected,
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Column {
-                                AsyncImage(
-                                    model = series.posterUrl,
-                                    contentDescription = series.name,
-                                    contentScale = ContentScale.Crop,
+                                Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .height(190.dp)
                                         .background(NavyDeep)
-                                )
-                                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                ) {
+                                    AsyncImage(
+                                        model = series.posterUrl,
+                                        contentDescription = series.name,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                    if (cleanYear.isNotEmpty()) {
+                                        Text(
+                                            text = cleanYear,
+                                            color = Color.White,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier
+                                                .align(Alignment.TopStart)
+                                                .padding(6.dp)
+                                                .background(Color.Black.copy(alpha = 0.72f), RoundedCornerShape(6.dp))
+                                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                    if (cleanRating.isNotEmpty()) {
+                                        Text(
+                                            text = "★ $cleanRating",
+                                            color = RoyalGoldLight,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .padding(6.dp)
+                                                .background(Color.Black.copy(alpha = 0.75f), RoundedCornerShape(6.dp))
+                                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     Text(
                                         text = series.name,
                                         color = Color.White,
@@ -2132,9 +3117,27 @@ private fun SeriesWorkspace(vm: AppViewModel, state: AppUiState) {
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis
                                     )
-                                    if (series.rating.isNotBlank()) {
-                                        Text("★ ${series.rating}", color = RoyalGold, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+                    if (state.seriesHasMore || state.seriesLoadingMore) {
+                        item(key = "series_load_more", span = { GridItemSpan(maxLineSpan) }) {
+                            Box(
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (state.seriesLoadingMore) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        CircularProgressIndicator(color = RoyalGold, modifier = Modifier.size(20.dp), strokeWidth = 2.2.dp)
+                                        Text(Loc.t("Loading more...", lang), color = RoyalGoldLight, fontSize = 13.sp)
                                     }
+                                } else {
+                                    TvActionButton(
+                                        text = "${Loc.t("Load More", lang)} (${state.seriesItems.size}+)",
+                                        accentColor = NavySurface,
+                                        onClick = { vm.loadMoreSeries() }
+                                    )
                                 }
                             }
                         }
@@ -2626,6 +3629,12 @@ private fun ServersWorkspace(vm: AppViewModel, state: AppUiState) {
                 accentColor = RoyalGold,
                 contentColor = NavyDeep,
                 onClick = { vm.openAddServer() }
+            )
+            TvActionButton(
+                text = Loc.t("Add via Phone QR", lang),
+                icon = Icons.Default.QrCode2,
+                accentColor = NavySurface,
+                onClick = { vm.openQrPairingDialog() }
             )
             if (state.servers.isNotEmpty()) {
                 TvActionButton(

@@ -3,6 +3,7 @@ package com.chosenplayer.tv.ui
 import android.os.SystemClock
 import android.view.KeyEvent
 import androidx.annotation.OptIn
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
@@ -25,6 +26,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
@@ -40,6 +42,7 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import coil.compose.AsyncImage
 import com.chosenplayer.tv.i18n.Loc
 import com.chosenplayer.tv.model.*
+import com.chosenplayer.tv.pairing.QrCodeGenerator
 import com.chosenplayer.tv.player.ChosenExoPlayer
 import com.chosenplayer.tv.storage.SecretStore
 import com.chosenplayer.tv.ui.components.TvActionButton
@@ -1754,6 +1757,110 @@ fun EpgProgramActionDialog(
                     accentColor = NavySurface,
                     onClick = onDismiss
                 )
+            }
+        }
+    }
+}
+
+
+@Composable
+fun QrPairingDialog(
+    pairingUrl: String,
+    statusMessage: String,
+    lang: String,
+    onDismiss: () -> Unit
+) {
+    val qrBitmap = remember(pairingUrl) {
+        QrCodeGenerator.generateBitmap(pairingUrl, sizePx = 420)
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Row(
+            modifier = Modifier
+                .widthIn(min = 520.dp, max = 720.dp)
+                .background(NavyPanel, RoundedCornerShape(20.dp))
+                .border(2.dp, RoyalGold.copy(alpha = 0.85f), RoundedCornerShape(20.dp))
+                .padding(24.dp),
+            horizontalArrangement = Arrangement.spacedBy(24.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(216.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color.White)
+                    .padding(10.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                if (qrBitmap != null) {
+                    Image(
+                        bitmap = qrBitmap.asImageBitmap(),
+                        contentDescription = "QR Pairing Code",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    CircularProgressIndicator(color = NavyDeep, modifier = Modifier.size(36.dp))
+                }
+            }
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = Loc.t("QR Phone Setup", lang),
+                    color = Color.White,
+                    fontSize = 21.sp,
+                    fontWeight = FontWeight.Black
+                )
+                Text(
+                    text = Loc.t("Scan QR with your phone camera", lang),
+                    color = RoyalGoldLight,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = Loc.t("Or open this address on your phone browser:", lang),
+                    color = TextSecondary,
+                    fontSize = 12.sp
+                )
+                Text(
+                    text = pairingUrl.ifBlank { "..." },
+                    color = TurqBright,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(NavyDeep, RoundedCornerShape(10.dp))
+                        .border(1.dp, NavyBorder, RoundedCornerShape(10.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                )
+                Text(
+                    text = statusMessage.ifBlank { Loc.t("Waiting for server from phone...", lang) },
+                    color = Color(0xFF4ADE80),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = Loc.t("Make sure phone and TV are on the same Wi-Fi", lang),
+                    color = TextMuted,
+                    fontSize = 11.sp
+                )
+                Row(
+                    modifier = Modifier.padding(top = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    TvActionButton(
+                        text = Loc.t("Close", lang),
+                        icon = Icons.Default.Close,
+                        accentColor = NavySurface,
+                        onClick = onDismiss
+                    )
+                }
             }
         }
     }

@@ -7,6 +7,7 @@ import com.chosenplayer.tv.epg.EpgEngine
 import com.chosenplayer.tv.media.ImdbService
 import com.chosenplayer.tv.media.SubtitleService
 import com.chosenplayer.tv.model.*
+import com.chosenplayer.tv.pairing.PhonePairingServer
 import com.chosenplayer.tv.player.ChosenExoPlayer
 import com.chosenplayer.tv.player.StreamRecorder
 import com.chosenplayer.tv.sources.*
@@ -26,6 +27,7 @@ import java.io.File
 import java.util.Locale
 
 enum class MainSection {
+    HOME,
     SEARCH,
     LIVE_TV,
     EPG_GRID,
@@ -79,7 +81,20 @@ data class AppUiState(
     val reminders: List<ProgramReminder> = emptyList(),
     val epgGridOffsetHours: Int = 0,
     val epgGridProgramAction: Pair<ChannelItem, EpgProgram>? = null,
-    val section: MainSection = MainSection.LIVE_TV,
+    // v2.2 VesperTV Shell, QR Phone Pairing, 4.5h Wide EPG & Infinite Scroll
+    val showQrPairingDialog: Boolean = false,
+    val qrPairingUrl: String = "",
+    val qrPairingMessage: String = "",
+    val liveWideEpgMode: Boolean = true,
+    val sidebarPinned: Boolean = false,
+    val inlineEpgOffsetHours: Int = 0,
+    val vodNextPage: Int = 1,
+    val vodHasMore: Boolean = false,
+    val vodLoadingMore: Boolean = false,
+    val seriesNextPage: Int = 1,
+    val seriesHasMore: Boolean = false,
+    val seriesLoadingMore: Boolean = false,
+    val section: MainSection = MainSection.HOME,
     val language: String = "en",
     val statusBanner: String = "",
     val epgStatus: String = "EPG: ...",
@@ -180,6 +195,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var playbackJob: Job? = null
     private var vodSuggestJob: Job? = null
     private var seriesSuggestJob: Job? = null
+    private var vodLoadJob: Job? = null
+    private var seriesLoadJob: Job? = null
+    private var vodMoreJob: Job? = null
+    private var seriesMoreJob: Job? = null
+    private var pairingServer: PhonePairingServer? = null
+    private val vodPageCache = LinkedHashMap<String, Triple<List<VodItem>, Boolean, Int>>()
+    private val seriesPageCache = LinkedHashMap<String, Triple<List<SeriesItem>, Boolean, Int>>()
     private var liveEpgSearchJob: Job? = null
     private var pendingStartupChannel: Pair<ChannelItem, Boolean>? = null
     private var activeLiveList: List<ChannelItem> = emptyList()
@@ -1297,16 +1319,42 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val srvId = resolveConnectedServerId() ?: return
         val prov = providers[srvId] ?: return
         vodSuggestJob?.cancel()
+        vodLoadJob?.cancel()
+        vodMoreJob?.cancel()
         val trimmed = searchQuery.trim()
+        val cacheKey = "$srvId|$categoryId"
+
+        if (trimmed.length < 2) {
+            val cached = synchronized(vodPageCache) { vodPageCache[cacheKey] }
+            if (cached != null) {
+                _ui.value = _ui.value.copy(
+                    activeServerId = srvId,
+                    vodCategoryId = categoryId,
+                    vodSearchQuery = searchQuery,
+                    vodItems = cached.first,
+                    vodHasMore = cached.second,
+                    vodNextPage = cached.third,
+                    vodLoading = false,
+                    vodLoadingMore = false,
+                    vodSearching = false,
+                    vodSuggestions = emptyList()
+                )
+                return
+            }
+        }
+
         _ui.value = _ui.value.copy(
             activeServerId = srvId,
             vodLoading = true,
+            vodLoadingMore = false,
             vodSearching = false,
             vodCategoryId = categoryId,
             vodSearchQuery = searchQuery,
+            vodNextPage = 1,
+            vodHasMore = false,
             vodSuggestions = if (trimmed.length < 2) emptyList() else _ui.value.vodSuggestions
         )
-        viewModelScope.launch {
+        vodLoadJob = viewModelScope.launch {
             val srvState = _ui.value.servers.firstOrNull { it.profile.id == srvId }
             if (srvState != null && srvState.vodCategories.isEmpty()) {
                 val fetchedCats = runCatching { prov.getCategories("vod") }.getOrDefault(emptyList())
@@ -1314,15 +1362,63 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     updateServerState(srvId) { it.copy(vodCategories = fetchedCats) }
                 }
             }
-            val items = runCatching {
-                if (trimmed.length >= 2) prov.searchVod(trimmed)
-                else prov.getVodItems(categoryId, 1).first
-            }.getOrDefault(emptyList()).distinctBy { it.uniqueKey }
-            cacheVodList(srvId, items)
+            val pageStep = if (prov is StalkerProvider) 3 else 1
+            val (items, hasMore) = runCatching {
+                if (trimmed.length >= 2) prov.searchVod(trimmed) to false
+                else prov.getVodItems(categoryId, 1)
+            }.getOrDefault(emptyList<VodItem>() to false)
+            val deduped = items.distinctBy { it.uniqueKey }
+            cacheVodList(srvId, deduped)
+            val nextPage = 1 + pageStep
+            if (trimmed.length < 2 && deduped.isNotEmpty()) {
+                synchronized(vodPageCache) {
+                    if (vodPageCache.size > 40) vodPageCache.remove(vodPageCache.keys.first())
+                    vodPageCache[cacheKey] = Triple(deduped, hasMore, nextPage)
+                }
+            }
             _ui.value = _ui.value.copy(
-                vodItems = items,
-                vodSuggestions = if (trimmed.length >= 2) items.take(12) else emptyList(),
-                vodLoading = false
+                vodItems = deduped,
+                vodHasMore = hasMore,
+                vodNextPage = nextPage,
+                vodSuggestions = if (trimmed.length >= 2) deduped.take(12) else emptyList(),
+                vodLoading = false,
+                vodLoadingMore = false
+            )
+        }
+    }
+
+    fun loadMoreVod() {
+        val st = _ui.value
+        if (st.vodLoading || st.vodLoadingMore || !st.vodHasMore || st.vodSearchQuery.trim().length >= 2) return
+        val srvId = resolveConnectedServerId() ?: return
+        val prov = providers[srvId] ?: return
+        val catId = st.vodCategoryId
+        val reqPage = st.vodNextPage.coerceAtLeast(2)
+        val cacheKey = "$srvId|$catId"
+        _ui.value = st.copy(vodLoadingMore = true)
+
+        vodMoreJob?.cancel()
+        vodMoreJob = viewModelScope.launch {
+            val pageStep = if (prov is StalkerProvider) 3 else 1
+            val (fetched, hasMore) = runCatching {
+                prov.getVodItems(catId, reqPage)
+            }.getOrDefault(emptyList<VodItem>() to false)
+            val cur = _ui.value
+            if (cur.vodCategoryId != catId || cur.activeServerId != srvId) return@launch
+            val existingKeys = cur.vodItems.map { it.uniqueKey }.toHashSet()
+            val added = fetched.filter { existingKeys.add(it.uniqueKey) }
+            val merged = if (added.isNotEmpty()) cur.vodItems + added else cur.vodItems
+            val finalHasMore = hasMore && added.isNotEmpty()
+            val nextPage = reqPage + pageStep
+            if (added.isNotEmpty()) cacheVodList(srvId, added)
+            synchronized(vodPageCache) {
+                vodPageCache[cacheKey] = Triple(merged, finalHasMore, nextPage)
+            }
+            _ui.value = cur.copy(
+                vodItems = merged,
+                vodHasMore = finalHasMore,
+                vodNextPage = nextPage,
+                vodLoadingMore = false
             )
         }
     }
@@ -1332,7 +1428,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _ui.value = _ui.value.copy(selectedVod = item, selectedImdb = null, selectedImdbForKey = item.uniqueKey, imdbLoading = true)
         imdbJob?.cancel()
         imdbJob = viewModelScope.launch {
-            val meta = runCatching { imdbService.lookup(item.originalName.ifBlank { item.name }, isSeries = false) }.getOrNull()
+            val meta = runCatching { imdbService.lookup(item.originalName.ifBlank { item.name }, isSeries = item.isSeries) }.getOrNull()
             if (_ui.value.selectedImdbForKey == item.uniqueKey) {
                 _ui.value = _ui.value.copy(selectedImdb = meta, imdbLoading = false)
             }
@@ -1340,6 +1436,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun openVodDetails(item: VodItem) {
+        if (item.isSeries) {
+            openSeriesDetails(
+                SeriesItem(
+                    serverId = item.serverId,
+                    id = item.id,
+                    name = item.name,
+                    originalName = item.originalName,
+                    categoryId = item.categoryId,
+                    categoryName = item.categoryName,
+                    posterUrl = item.posterUrl,
+                    year = item.year,
+                    rating = item.rating,
+                    description = item.description,
+                    cmd = item.cmd
+                )
+            )
+            return
+        }
         _ui.value = _ui.value.copy(vodDetailsItem = item)
         selectVod(item)
     }
@@ -1426,16 +1540,42 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val srvId = resolveConnectedServerId() ?: return
         val prov = providers[srvId] ?: return
         seriesSuggestJob?.cancel()
+        seriesLoadJob?.cancel()
+        seriesMoreJob?.cancel()
         val trimmed = searchQuery.trim()
+        val cacheKey = "$srvId|$categoryId"
+
+        if (trimmed.length < 2) {
+            val cached = synchronized(seriesPageCache) { seriesPageCache[cacheKey] }
+            if (cached != null) {
+                _ui.value = _ui.value.copy(
+                    activeServerId = srvId,
+                    seriesCategoryId = categoryId,
+                    seriesSearchQuery = searchQuery,
+                    seriesItems = cached.first,
+                    seriesHasMore = cached.second,
+                    seriesNextPage = cached.third,
+                    seriesLoading = false,
+                    seriesLoadingMore = false,
+                    seriesSearching = false,
+                    seriesSuggestions = emptyList()
+                )
+                return
+            }
+        }
+
         _ui.value = _ui.value.copy(
             activeServerId = srvId,
             seriesLoading = true,
+            seriesLoadingMore = false,
             seriesSearching = false,
             seriesCategoryId = categoryId,
             seriesSearchQuery = searchQuery,
+            seriesNextPage = 1,
+            seriesHasMore = false,
             seriesSuggestions = if (trimmed.length < 2) emptyList() else _ui.value.seriesSuggestions
         )
-        viewModelScope.launch {
+        seriesLoadJob = viewModelScope.launch {
             val srvState = _ui.value.servers.firstOrNull { it.profile.id == srvId }
             if (srvState != null && srvState.seriesCategories.isEmpty()) {
                 val fetchedCats = runCatching { prov.getCategories("series") }.getOrDefault(emptyList())
@@ -1443,15 +1583,63 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     updateServerState(srvId) { it.copy(seriesCategories = fetchedCats) }
                 }
             }
-            val items = runCatching {
-                if (trimmed.length >= 2) prov.searchSeries(trimmed)
-                else prov.getSeriesItems(categoryId, 1).first
-            }.getOrDefault(emptyList()).distinctBy { it.uniqueKey }
-            cacheSeriesList(srvId, items)
+            val pageStep = if (prov is StalkerProvider) 3 else 1
+            val (items, hasMore) = runCatching {
+                if (trimmed.length >= 2) prov.searchSeries(trimmed) to false
+                else prov.getSeriesItems(categoryId, 1)
+            }.getOrDefault(emptyList<SeriesItem>() to false)
+            val deduped = items.distinctBy { it.uniqueKey }
+            cacheSeriesList(srvId, deduped)
+            val nextPage = 1 + pageStep
+            if (trimmed.length < 2 && deduped.isNotEmpty()) {
+                synchronized(seriesPageCache) {
+                    if (seriesPageCache.size > 40) seriesPageCache.remove(seriesPageCache.keys.first())
+                    seriesPageCache[cacheKey] = Triple(deduped, hasMore, nextPage)
+                }
+            }
             _ui.value = _ui.value.copy(
-                seriesItems = items,
-                seriesSuggestions = if (trimmed.length >= 2) items.take(12) else emptyList(),
-                seriesLoading = false
+                seriesItems = deduped,
+                seriesHasMore = hasMore,
+                seriesNextPage = nextPage,
+                seriesSuggestions = if (trimmed.length >= 2) deduped.take(12) else emptyList(),
+                seriesLoading = false,
+                seriesLoadingMore = false
+            )
+        }
+    }
+
+    fun loadMoreSeries() {
+        val st = _ui.value
+        if (st.seriesLoading || st.seriesLoadingMore || !st.seriesHasMore || st.seriesSearchQuery.trim().length >= 2) return
+        val srvId = resolveConnectedServerId() ?: return
+        val prov = providers[srvId] ?: return
+        val catId = st.seriesCategoryId
+        val reqPage = st.seriesNextPage.coerceAtLeast(2)
+        val cacheKey = "$srvId|$catId"
+        _ui.value = st.copy(seriesLoadingMore = true)
+
+        seriesMoreJob?.cancel()
+        seriesMoreJob = viewModelScope.launch {
+            val pageStep = if (prov is StalkerProvider) 3 else 1
+            val (fetched, hasMore) = runCatching {
+                prov.getSeriesItems(catId, reqPage)
+            }.getOrDefault(emptyList<SeriesItem>() to false)
+            val cur = _ui.value
+            if (cur.seriesCategoryId != catId || cur.activeServerId != srvId) return@launch
+            val existingKeys = cur.seriesItems.map { it.uniqueKey }.toHashSet()
+            val added = fetched.filter { existingKeys.add(it.uniqueKey) }
+            val merged = if (added.isNotEmpty()) cur.seriesItems + added else cur.seriesItems
+            val finalHasMore = hasMore && added.isNotEmpty()
+            val nextPage = reqPage + pageStep
+            if (added.isNotEmpty()) cacheSeriesList(srvId, added)
+            synchronized(seriesPageCache) {
+                seriesPageCache[cacheKey] = Triple(merged, finalHasMore, nextPage)
+            }
+            _ui.value = cur.copy(
+                seriesItems = merged,
+                seriesHasMore = finalHasMore,
+                seriesNextPage = nextPage,
+                seriesLoadingMore = false
             )
         }
     }
@@ -2303,8 +2491,87 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // ==================== v2.2 QR PHONE PAIRING, VESPERTV SHELL & HOME HUB ====================
+
+    fun toggleLiveWideEpgMode() {
+        _ui.value = _ui.value.copy(liveWideEpgMode = !_ui.value.liveWideEpgMode)
+    }
+
+    fun toggleSidebarPinned() {
+        _ui.value = _ui.value.copy(sidebarPinned = !_ui.value.sidebarPinned)
+    }
+
+    fun shiftInlineEpgHours(delta: Int) {
+        val next = (_ui.value.inlineEpgOffsetHours + delta).coerceIn(-12, 48)
+        _ui.value = _ui.value.copy(inlineEpgOffsetHours = next)
+    }
+
+    fun resetInlineEpgHours() {
+        _ui.value = _ui.value.copy(inlineEpgOffsetHours = 0)
+    }
+
+    fun resumeLastRecentChannel() {
+        val recentKeys = _ui.value.recentChannelKeys
+        val allChannels = _ui.value.servers.filter { it.connected }.flatMap { it.liveChannels }
+        val target = recentKeys.firstNotNullOfOrNull { key ->
+            allChannels.firstOrNull { it.uniqueKey == key }
+        } ?: allChannels.firstOrNull()
+        if (target != null) {
+            setSection(MainSection.LIVE_TV)
+            playChannel(target, goFullscreen = false)
+        } else {
+            setSection(MainSection.LIVE_TV)
+        }
+    }
+
+    fun openQrPairingDialog() {
+        closeQrPairingDialog()
+        val lang = _ui.value.language
+        try {
+            val srv = PhonePairingServer(lang = lang) { payload ->
+                viewModelScope.launch(Dispatchers.Main) {
+                    _ui.value = _ui.value.copy(
+                        qrPairingMessage = "✓ ${payload.name} — ${com.chosenplayer.tv.i18n.Loc.t("Server received from phone!", _ui.value.language)}",
+                        statusBanner = "${payload.name}: ${com.chosenplayer.tv.i18n.Loc.t("Server received from phone!", _ui.value.language)}"
+                    )
+                    saveServer(
+                        existingId = null,
+                        name = payload.name,
+                        type = payload.type,
+                        url = payload.url,
+                        username = payload.username,
+                        passwordPlain = payload.password,
+                        macPlain = payload.mac,
+                        customEpgUrl = payload.customEpgUrl,
+                        customUserAgent = payload.customUserAgent
+                    )
+                }
+            }
+            val url = srv.start()
+            pairingServer = srv
+            _ui.value = _ui.value.copy(
+                showQrPairingDialog = true,
+                qrPairingUrl = url,
+                qrPairingMessage = com.chosenplayer.tv.i18n.Loc.t("Waiting for server from phone...", lang)
+            )
+        } catch (t: Throwable) {
+            _ui.value = _ui.value.copy(
+                showQrPairingDialog = false,
+                statusBanner = "QR Pairing error: ${t.message ?: t.javaClass.simpleName}"
+            )
+        }
+    }
+
+    fun closeQrPairingDialog() {
+        runCatching { pairingServer?.stop() }
+        pairingServer = null
+        _ui.value = _ui.value.copy(showQrPairingDialog = false, qrPairingMessage = "")
+    }
+
     override fun onCleared() {
         super.onCleared()
+        runCatching { pairingServer?.stop() }
+        pairingServer = null
         recorder.stopRecording()
         player.release()
     }

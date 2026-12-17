@@ -299,17 +299,26 @@ class StalkerProvider(
         if (rows.isEmpty() && mediaType != "live") {
             rows = runCatching { extractArray(callJs(type, "get_genres")) }.getOrDefault(emptyList())
         }
-        // Fallback for portals that keep Series categories inside type="vod"
+        // Fallback for portals (like zen4k/fusion4k) that return only dummy "*"/"0" under series and keep Series inside type="vod"
         if (mediaType == "series") {
-            if (rows.isNotEmpty()) {
+            val realRows = rows.filter { r ->
+                val id = r.optString("id", "").trim()
+                id.isNotEmpty() && id != "*" && id != "0"
+            }
+            if (realRows.isNotEmpty()) {
+                rows = realRows
                 seriesUsesVodModule = false
             } else {
                 val vodRows = runCatching { extractArray(callJs("vod", "get_categories")) }.getOrDefault(emptyList())
+                    .ifEmpty { runCatching { extractArray(callJs("vod", "get_genres")) }.getOrDefault(emptyList()) }
                 rows = vodRows.filter { r ->
+                    val id = r.optString("id", "").trim()
+                    if (id.isEmpty() || id == "*" || id == "0") return@filter false
                     val t = r.optString("title", r.optString("name", "")).lowercase(Locale.ROOT)
                     val al = r.optString("alias", "").lowercase(Locale.ROOT)
                     t.contains("series") || t.contains("tv show") || t.contains("tv-show") ||
-                        t.contains("סדרות") || al.contains("series")
+                        t.contains("serial") || t.contains("seasons") || t.contains("anime") ||
+                        t.contains("drama") || t.contains("episode") || t.contains("סדרות") || al.contains("series")
                 }
                 if (rows.isNotEmpty()) seriesUsesVodModule = true
             }
@@ -445,7 +454,8 @@ class StalkerProvider(
                     }
                 }
             }
-            hasMore = total == 0 || p * 14 < total
+            val pageSize = (js as? JSONObject)?.optInt("max_page_items", 0)?.takeIf { it > 0 } ?: rows.size
+            hasMore = if (total > 0 && pageSize > 0) p * pageSize < total else rows.size >= 10
             if (!hasMore) break
         }
         return collected to hasMore
@@ -531,7 +541,8 @@ class StalkerProvider(
                     }
                 }
             }
-            hasMore = total == 0 || p * 14 < total
+            val pageSize = (js as? JSONObject)?.optInt("max_page_items", 0)?.takeIf { it > 0 } ?: rows.size
+            hasMore = if (total > 0 && pageSize > 0) p * pageSize < total else rows.size >= 10
             if (!hasMore) break
         }
         return collected to hasMore
@@ -908,6 +919,7 @@ class StalkerProvider(
                                 serverId = serverId,
                                 seriesId = series.id,
                                 seasonNumber = season.seasonNumber,
+                                seasonId = season.id,
                                 episodeNumber = num,
                                 id = epId,
                                 title = epTitle,
@@ -942,18 +954,29 @@ class StalkerProvider(
             r.optString("alias", ""),
             fallback = "Movie #$id"
         )
+        val catName = vodCatMap[catId] ?: r.optString("category_name", "")
+        val isSeriesFlag = r.optString("is_series", r.optString("is_serial", "0")).trim()
+        val seriesArr = r.optJSONArray("series")
+        val seriesStr = r.optString("series", "").trim()
+        val catLow = catName.lowercase(Locale.ROOT)
+        val detectedSeries = isSeriesFlag == "1" || isSeriesFlag.equals("true", true) ||
+            (seriesArr != null && seriesArr.length() > 0) ||
+            (seriesStr.isNotEmpty() && seriesStr != "[]" && seriesStr != "0" && seriesStr != "false") ||
+            catLow.contains("series") || catLow.contains("tv show") || catLow.contains("tv-show") || catLow.contains("סדרות")
+
         return VodItem(
             serverId = serverId,
             id = id,
             name = displayName,
             originalName = origName.ifBlank { displayName },
             categoryId = catId,
-            categoryName = vodCatMap[catId] ?: r.optString("category_name", ""),
-            posterUrl = resolveAbsoluteUrl(r.optString("screenshot_uri", r.optString("poster", r.optString("logo", "")))),
+            categoryName = catName,
+            posterUrl = resolveAssetUrl(r.optString("screenshot_uri", r.optString("poster", r.optString("logo", r.optString("cover", "")))), "misc/screenshots/"),
             year = r.optString("year", ""),
             rating = r.optString("rating_imdb", r.optString("rating_kinopoisk", "")),
             description = r.optString("description", r.optString("descr", r.optString("plot", ""))),
-            cmd = r.optString("cmd", "")
+            cmd = r.optString("cmd", ""),
+            isSeries = detectedSeries
         )
     }
 
@@ -982,7 +1005,7 @@ class StalkerProvider(
             originalName = origName.ifBlank { displayName },
             categoryId = catId,
             categoryName = seriesCatMap[catId] ?: r.optString("category_name", ""),
-            posterUrl = resolveAbsoluteUrl(r.optString("screenshot_uri", r.optString("poster", r.optString("logo", "")))),
+            posterUrl = resolveAssetUrl(r.optString("screenshot_uri", r.optString("poster", r.optString("logo", r.optString("cover", "")))), "misc/screenshots/"),
             year = r.optString("year", ""),
             rating = r.optString("rating_imdb", r.optString("rating_kinopoisk", "")),
             description = r.optString("description", r.optString("descr", r.optString("plot", ""))),
@@ -1054,12 +1077,33 @@ class StalkerProvider(
         return s.trim()
     }
 
-    private fun resolveAbsoluteUrl(raw: String): String {
-        val s = raw.trim()
-        if (s.isEmpty() || s.startsWith("http://") || s.startsWith("https://")) return s
+    private fun resolveAbsoluteUrl(raw: String): String = resolveAssetUrl(raw, "misc/logos/320/")
+
+    private fun resolveAssetUrl(raw: String, defaultSubDir: String): String {
+        var s = raw.replace("\\/", "/").trim()
+        if (s.isEmpty()) return ""
+        if (s.startsWith("//")) s = "http:$s"
+        if (s.startsWith("http://", true) || s.startsWith("https://", true)) {
+            if (s.startsWith("http://localhost", true) || s.startsWith("http://127.0.0.1", true)) {
+                return runCatching {
+                    val pUri = URI(endpointUrl)
+                    val tUri = URI(s)
+                    val pq = (tUri.rawPath ?: "") + (tUri.rawQuery?.let { "?$it" } ?: "")
+                    "${pUri.scheme}://${pUri.authority}$pq"
+                }.getOrDefault(s)
+            }
+            return s
+        }
         return try {
             val u = URI(endpointUrl)
-            "${u.scheme}://${u.authority}/${s.trimStart('/')}"
+            val path = if (!s.contains('/')) {
+                val basePath = (u.rawPath ?: "/portal.php").replace("/server/load.php", "/portal.php")
+                val dir = basePath.substringBeforeLast('/', "") + "/"
+                "$dir$defaultSubDir$s"
+            } else {
+                "/${s.trimStart('/')}"
+            }
+            "${u.scheme}://${u.authority}$path"
         } catch (_: Exception) {
             s
         }
@@ -1195,12 +1239,47 @@ class StalkerProvider(
         val epNum = episode.episodeNumber.toString()
 
         suspend fun resolveAttempt(): String {
-            var u = tryCreateLink("vod", baseCmd, epNum)
-            if (u.isNotEmpty()) return u
-            u = tryCreateLink("series", baseCmd, epNum)
-            if (u.isNotEmpty()) return u
+            val primary = if (seriesUsesVodModule) "vod" else "series"
+            val secondary = if (seriesUsesVodModule) "series" else "vod"
+            if (episode.cmd.isNotBlank()) {
+                var u = tryCreateLink(primary, baseCmd, epNum)
+                if (u.isNotEmpty()) return u
+                u = tryCreateLink(secondary, baseCmd, epNum)
+                if (u.isNotEmpty()) return u
+                val direct = extractHttpUrl(baseCmd)
+                if (direct.isNotEmpty()) return direct
+                val b64 = tryDecodeBase64CmdUrl(baseCmd)
+                if (b64.isNotEmpty()) return b64
+            }
+            if (episode.seriesId.isNotBlank() && episode.seasonId.isNotBlank() && episode.id.isNotBlank()) {
+                for (mod in listOf(primary, secondary)) {
+                    val fRows = runCatching {
+                        extractArray(callJs(mod, "get_ordered_list", "movie_id" to episode.seriesId, "season_id" to episode.seasonId, "episode_id" to episode.id, "p" to "1"))
+                    }.getOrDefault(emptyList())
+                    if (fRows.isNotEmpty() && !isLikelyCatalogDump(fRows, episode.seriesId)) {
+                        for (r in fRows) {
+                            val fCmd = r.optString("cmd", "").trim()
+                            val fId = r.optString("id", "").trim()
+                            if (fCmd.isNotEmpty()) {
+                                val u = tryCreateLink(mod, fCmd, epNum)
+                                if (u.isNotEmpty()) return u
+                                val d = extractHttpUrl(fCmd)
+                                if (d.isNotEmpty()) return d
+                                val b64 = tryDecodeBase64CmdUrl(fCmd)
+                                if (b64.isNotEmpty()) return b64
+                            }
+                            if (fId.isNotEmpty()) {
+                                val u = tryCreateLink(mod, "/media/file_$fId.mpg", epNum)
+                                if (u.isNotEmpty()) return u
+                            }
+                        }
+                    }
+                }
+            }
             if (episode.id.isNotBlank()) {
-                u = tryCreateLink("vod", "/media/file_${episode.id}.mpg", epNum)
+                var u = tryCreateLink(primary, "/media/file_${episode.id}.mpg", epNum)
+                if (u.isNotEmpty()) return u
+                u = tryCreateLink(secondary, "/media/file_${episode.id}.mpg", epNum)
                 if (u.isNotEmpty()) return u
             }
             return extractHttpUrl(baseCmd)

@@ -752,8 +752,8 @@ fun FullscreenControlsOverlay(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(NavyPanel.copy(alpha = 0.85f), RoundedCornerShape(16.dp))
-                        .border(1.5.dp, RoyalGold.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
+                        .background(Color.Black.copy(alpha = 0.72f), RoundedCornerShape(16.dp))
+                        .border(1.dp, RoyalGold.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
                         .padding(horizontal = 18.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(16.dp)
