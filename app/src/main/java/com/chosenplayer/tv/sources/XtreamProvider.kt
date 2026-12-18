@@ -368,6 +368,7 @@ class XtreamProvider(
             while (r.hasNext()) {
                 when (r.nextName()) {
                     "series_id" -> id = nextStringSafe(r).trim()
+                    "id", "stream_id" -> if (id.isEmpty()) id = nextStringSafe(r).trim()
                     "name" -> name = nextStringSafe(r).trim()
                     "o_name" -> oName = nextStringSafe(r).trim()
                     "title" -> title = nextStringSafe(r).trim()
@@ -454,17 +455,40 @@ class XtreamProvider(
 
     private val seriesInfoCache = HashMap<String, JSONObject>()
 
+    private suspend fun getTextWithUa(url: String, ua: String): String = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", ua)
+            .build()
+        SharedHttp.client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
+            resp.body?.string() ?: ""
+        }
+    }
+
     private suspend fun getSeriesInfoJson(seriesId: String): JSONObject? {
         seriesInfoCache[seriesId]?.let { return it }
-        var raw = runCatching { getText(apiUrl("get_series_info", "&series_id=$seriesId")) }.getOrDefault("")
-            .trim().trimStart('\uFEFF').trim()
-        val firstBrace = raw.indexOf('{')
-        val lastBrace = raw.lastIndexOf('}')
-        if (firstBrace < 0 || lastBrace <= firstBrace) return null
-        raw = raw.substring(firstBrace, lastBrace + 1)
-        val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return null
-        seriesInfoCache[seriesId] = obj
-        return obj
+        val url = apiUrl("get_series_info", "&series_id=$seriesId")
+        val uas = listOf(
+            "VLC/3.0.20 LibVLC/3.0.20",
+            "IPTVSmartersPro",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        )
+        for (ua in uas) {
+            var raw = runCatching { getTextWithUa(url, ua) }.getOrDefault("")
+                .trim().trimStart('\uFEFF').trim()
+            val firstBrace = raw.indexOf('{')
+            val lastBrace = raw.lastIndexOf('}')
+            if (firstBrace >= 0 && lastBrace > firstBrace) {
+                raw = raw.substring(firstBrace, lastBrace + 1)
+                val obj = runCatching { JSONObject(raw) }.getOrNull()
+                if (obj != null && (obj.has("episodes") || obj.has("seasons") || obj.has("info"))) {
+                    seriesInfoCache[seriesId] = obj
+                    return obj
+                }
+            }
+        }
+        return null
     }
 
     private fun extractEpisodeObjects(container: Any?): List<JSONObject> {

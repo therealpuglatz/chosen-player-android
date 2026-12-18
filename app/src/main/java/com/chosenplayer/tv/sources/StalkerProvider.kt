@@ -1,6 +1,9 @@
 package com.chosenplayer.tv.sources
 
 import android.util.Base64
+import android.util.JsonReader
+import android.util.JsonToken
+import java.io.InputStreamReader
 
 import com.chosenplayer.tv.epg.ChannelNormalizer
 import com.chosenplayer.tv.model.*
@@ -31,7 +34,7 @@ class StalkerProvider(
     override val providerEpgUrls: List<String> = emptyList()
 
     private var endpointUrl: String = normalizeEndpoint(rawUrl)
-    private val mac: String = rawMac.trim().lowercase(Locale.ROOT)
+    private val mac: String = normalizeMacAddress(rawMac)
     private var token: String = ""
     private var handshakeRandom: String = ""
     private val cookieMap = LinkedHashMap<String, String>()
@@ -42,7 +45,9 @@ class StalkerProvider(
     @Volatile private var cachedLive: List<ChannelItem> = emptyList()
     private val knownVod = LinkedHashMap<String, VodItem>()
     private val knownSeries = LinkedHashMap<String, SeriesItem>()
+    private val knownSeriesInlineEpisodes = LinkedHashMap<String, List<EpisodeItem>>()
     @Volatile private var seriesUsesVodModule: Boolean = false
+    @Volatile private var lastDiagError: String = "" 
 
     companion object {
         private const val MAG_UA = "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 MAG250 stbapp ver: 4 rev: 1812"
@@ -82,6 +87,17 @@ class StalkerProvider(
             return list.toList()
         }
 
+        fun normalizeMacAddress(raw: String): String {
+            val cleaned = raw.trim().replace("-", ":").replace(" ", "").lowercase(Locale.ROOT)
+            if (cleaned.length == 12 && cleaned.all { it in '0'..'9' || it in 'a'..'f' }) {
+                return cleaned.chunked(2).joinToString(":")
+            }
+            return cleaned
+        }
+
+        private fun encodeQuery(value: String): String =
+            URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+
         private fun hexHash(algo: String, input: String): String {
             val bytes = MessageDigest.getInstance(algo).digest(input.toByteArray(Charsets.UTF_8))
             return bytes.joinToString("") { "%02X".format(it) }
@@ -97,7 +113,7 @@ class StalkerProvider(
     }
 
     private fun buildHeaders(): Map<String, String> {
-        val macEnc = URLEncoder.encode(mac, "UTF-8")
+        val macEnc = encodeQuery(mac)
         val mergedCookies = LinkedHashMap<String, String>()
         mergedCookies["mac"] = macEnc
         mergedCookies["stb_lang"] = "en"
@@ -124,43 +140,63 @@ class StalkerProvider(
         return buildHeaders()
     }
 
+    private fun buildApiUrl(type: String, action: String, vararg params: Pair<String, String>): String {
+        val sb = StringBuilder(endpointUrl)
+        sb.append(if (endpointUrl.contains('?')) '&' else '?')
+        sb.append("type=").append(encodeQuery(type))
+        sb.append("&action=").append(encodeQuery(action))
+        sb.append("&JsHttpRequest=1-xml")
+        for ((k, v) in params) {
+            sb.append('&').append(encodeQuery(k)).append('=').append(encodeQuery(v))
+        }
+        return sb.toString()
+    }
+
+    private fun absorbSetCookies(setCookies: List<String>) {
+        if (setCookies.isEmpty()) return
+        synchronized(cookieMap) {
+            for (sc in setCookies) {
+                val pair = sc.substringBefore(';').trim()
+                val eq = pair.indexOf('=')
+                if (eq > 0) {
+                    val ck = pair.substring(0, eq).trim()
+                    val cv = pair.substring(eq + 1).trim()
+                    if (ck.isNotEmpty() && !cv.equals("deleted", true)) {
+                        cookieMap[ck] = cv
+                    }
+                }
+            }
+        }
+    }
+
     private suspend fun callJs(type: String, action: String, vararg params: Pair<String, String>): Any? =
         withContext(Dispatchers.IO) {
-            val sb = StringBuilder(endpointUrl)
-            sb.append(if (endpointUrl.contains('?')) '&' else '?')
-            sb.append("type=").append(URLEncoder.encode(type, "UTF-8"))
-            sb.append("&action=").append(URLEncoder.encode(action, "UTF-8"))
-            sb.append("&JsHttpRequest=1-xml")
-            for ((k, v) in params) {
-                sb.append('&').append(URLEncoder.encode(k, "UTF-8"))
-                    .append('=').append(URLEncoder.encode(v, "UTF-8"))
-            }
-            val reqBuilder = Request.Builder().url(sb.toString())
+            val reqBuilder = Request.Builder().url(buildApiUrl(type, action, *params))
             for ((k, v) in buildHeaders()) reqBuilder.header(k, v)
-            val httpClient = if (action == "get_all_channels") SharedHttp.longReadClient else SharedHttp.client
+            val httpClient = if (action == "get_all_channels") SharedHttp.noRedirectLongClient else SharedHttp.noRedirectClient
             httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                val setCookies = resp.headers("Set-Cookie")
-                if (setCookies.isNotEmpty()) {
-                    synchronized(cookieMap) {
-                        for (sc in setCookies) {
-                            val pair = sc.substringBefore(';').trim()
-                            val eq = pair.indexOf('=')
-                            if (eq > 0) {
-                                val ck = pair.substring(0, eq).trim()
-                                val cv = pair.substring(eq + 1).trim()
-                                if (ck.isNotEmpty() && !cv.equals("deleted", true)) {
-                                    cookieMap[ck] = cv
-                                }
-                            }
-                        }
-                    }
+                absorbSetCookies(resp.headers("Set-Cookie"))
+                if (resp.code >= 300) {
+                    lastDiagError = "HTTP ${resp.code} on $action"
+                    throw IllegalStateException("Portal HTTP ${resp.code} ($action)")
                 }
                 var body = resp.body?.string()?.trim()?.trimStart('\uFEFF')?.trim() ?: ""
                 if (body.isEmpty()) return@use null
-                val firstBrace = body.indexOf('{')
-                val lastBrace = body.lastIndexOf('}')
-                if (firstBrace >= 0 && lastBrace > firstBrace) {
-                    body = body.substring(firstBrace, lastBrace + 1)
+                if (Regex("^(authorization failed|authentication failed|access denied|unauthorized|forbidden)\\b", RegexOption.IGNORE_CASE).containsMatchIn(body)) {
+                    lastDiagError = body.take(48)
+                    throw IllegalStateException("Device rejected by portal ($lastDiagError)")
+                }
+                val firstObj = body.indexOf('{')
+                val firstArr = body.indexOf('[')
+                val startIdx = when {
+                    firstObj >= 0 && (firstArr < 0 || firstObj < firstArr) -> firstObj
+                    firstArr >= 0 -> firstArr
+                    else -> -1
+                }
+                if (startIdx >= 0) {
+                    val closeChar = if (body[startIdx] == '[') ']' else '}'
+                    val endIdx = body.lastIndexOf(closeChar)
+                    if (endIdx > startIdx) body = body.substring(startIdx, endIdx + 1)
                 }
                 val parsed = runCatching { JSONTokener(body).nextValue() }.getOrNull() ?: return@use null
                 if (parsed is JSONObject) {
@@ -265,42 +301,77 @@ class StalkerProvider(
         }
     }
 
+    private fun checkProfileBlocked(profile: JSONObject?) {
+        if (profile == null) return
+        val inner = profile.optJSONObject("data") ?: profile
+        for (obj in listOf(profile, inner)) {
+            val b = obj.optString("blocked", "").trim()
+            if (b == "1" || b.equals("true", true)) {
+                lastDiagError = "MAC blocked by portal"
+                throw IllegalStateException("MAC/device blocked or rejected by portal.")
+            }
+        }
+    }
+
     override suspend fun connect(onProgress: (String) -> Unit) {
         onProgress("Stalker handshake...")
-        var connected = false
+        val originalRoute = endpointUrl
+        val routes = probeRoutes(originalRoute)
+        var connectedRoute: String? = null
         var lastErr = "Portal unreachable"
-        for (route in probeRoutes(endpointUrl)) {
+        var bestChannels: List<ChannelItem> = emptyList()
+
+        for (route in routes) {
             endpointUrl = route
+            token = ""
+            handshakeRandom = ""
+            synchronized(cookieMap) { cookieMap.clear() }
             try {
                 val hello = callJs("stb", "handshake", "token" to "") as? JSONObject
                 val tok = hello?.optString("token", "")?.trim() ?: ""
-                if (tok.isNotEmpty()) {
-                    token = tok
-                    handshakeRandom = hello?.optString("random", "") ?: ""
-                    connected = true
+                if (tok.isEmpty()) {
+                    lastErr = "${URI(route).path}: no token"
+                    continue
+                }
+                token = tok
+                handshakeRandom = hello?.optString("random", "") ?: ""
+
+                onProgress("Loading MAG250 profile...")
+                val profile = fetchProfileFull()
+                checkProfileBlocked(profile)
+                runCatching { callJs("stb", "get_localization") }
+
+                val accInfo = runCatching { callJs("account_info", "get_main_info") as? JSONObject }.getOrNull()
+                val profData = profile?.optJSONObject("data") ?: profile
+                val accData = accInfo?.optJSONObject("data") ?: accInfo
+                val exp = accData?.optString("phone", "")?.ifBlank { null }
+                    ?: accData?.optString("end_date", "")?.ifBlank { null }
+                    ?: profData?.optString("expire_billing_date", "")?.ifBlank { null }
+                    ?: profData?.optString("end_date", "")?.ifBlank { null }
+                if (!exp.isNullOrBlank()) expiryText = exp.take(24)
+
+                onProgress("Loading live genres...")
+                val cats = getCategories("live")
+
+                onProgress("Loading live channels...")
+                val chs = loadAllLiveChannels()
+
+                if (chs.isNotEmpty() || cats.isNotEmpty()) {
+                    connectedRoute = route
+                    bestChannels = chs
                     break
                 }
+                lastErr = "${URI(route).path}: 0 channels (${lastDiagError.ifBlank { "check MAC" }})"
             } catch (e: Exception) {
                 lastErr = e.message ?: "Handshake error"
             }
         }
-        if (!connected) throw IllegalStateException("Stalker handshake failed: $lastErr")
 
-        onProgress("Loading MAG250 profile...")
-        val profile = fetchProfileFull()
-        runCatching { callJs("stb", "get_localization") }
-
-        val accInfo = runCatching { callJs("account_info", "get_main_info") as? JSONObject }.getOrNull()
-        val exp = accInfo?.optString("phone", "")?.ifBlank { null }
-            ?: accInfo?.optString("end_date", "")?.ifBlank { null }
-            ?: profile?.optString("expire_billing_date", "")?.ifBlank { null }
-        if (!exp.isNullOrBlank()) expiryText = exp.take(16)
-
-        onProgress("Loading live genres...")
-        getCategories("live")
-
-        onProgress("Loading live channels...")
-        cachedLive = loadAllLiveChannels()
+        if (connectedRoute == null) {
+            endpointUrl = originalRoute
+            throw IllegalStateException("Stalker connect failed: $lastErr")
+        }
+        cachedLive = bestChannels
     }
 
     override suspend fun getCategories(mediaType: String): List<CategoryInfo> {
@@ -367,16 +438,170 @@ class StalkerProvider(
         return list
     }
 
+    private fun nextJsonStringSafe(reader: JsonReader): String {
+        return when (reader.peek()) {
+            JsonToken.NULL -> { reader.nextNull(); "" }
+            JsonToken.STRING, JsonToken.NUMBER -> reader.nextString()
+            JsonToken.BOOLEAN -> reader.nextBoolean().toString()
+            else -> { reader.skipValue(); "" }
+        }
+    }
+
+    private fun readChannelFromJsonReader(reader: JsonReader): ChannelItem? {
+        var id = ""
+        var name = ""
+        var title = ""
+        var cmd = ""
+        var cmdsUrl = ""
+        var tvGenreId = ""
+        var genreId = ""
+        var categoryId = ""
+        var genreName = ""
+        var logo = ""
+        var logoUri = ""
+        var tvArchive = ""
+        var tvArchiveDur = 0
+
+        reader.beginObject()
+        while (reader.hasNext()) {
+            when (reader.nextName()) {
+                "id" -> id = nextJsonStringSafe(reader).trim()
+                "name" -> name = nextJsonStringSafe(reader).trim()
+                "title" -> title = nextJsonStringSafe(reader).trim()
+                "cmd" -> cmd = nextJsonStringSafe(reader).trim()
+                "cmds" -> {
+                    if (reader.peek() == JsonToken.BEGIN_ARRAY) {
+                        reader.beginArray()
+                        while (reader.hasNext()) {
+                            if (reader.peek() == JsonToken.BEGIN_OBJECT) {
+                                reader.beginObject()
+                                while (reader.hasNext()) {
+                                    if (reader.nextName() == "url") {
+                                        val u = nextJsonStringSafe(reader).trim()
+                                        if (cmdsUrl.isEmpty() && u.isNotEmpty()) cmdsUrl = u
+                                    } else {
+                                        reader.skipValue()
+                                    }
+                                }
+                                reader.endObject()
+                            } else {
+                                reader.skipValue()
+                            }
+                        }
+                        reader.endArray()
+                    } else {
+                        reader.skipValue()
+                    }
+                }
+                "tv_genre_id" -> tvGenreId = nextJsonStringSafe(reader).trim()
+                "genre_id" -> genreId = nextJsonStringSafe(reader).trim()
+                "category_id" -> categoryId = nextJsonStringSafe(reader).trim()
+                "genre_name", "category_name" -> if (genreName.isEmpty()) genreName = nextJsonStringSafe(reader).trim() else reader.skipValue()
+                "logo" -> logo = nextJsonStringSafe(reader).trim()
+                "logo_uri" -> logoUri = nextJsonStringSafe(reader).trim()
+                "tv_archive" -> tvArchive = nextJsonStringSafe(reader).trim()
+                "tv_archive_duration" -> tvArchiveDur = nextJsonStringSafe(reader).trim().toIntOrNull() ?: 0
+                else -> reader.skipValue()
+            }
+        }
+        reader.endObject()
+
+        val finalCmd = cmd.ifEmpty { cmdsUrl }
+        if (finalCmd.isEmpty()) return null
+        val finalId = id.ifEmpty { "cmd-" + hexHash("SHA-256", finalCmd).take(16) }
+        val finalName = name.ifEmpty { title.ifEmpty { "Channel $finalId" } }
+        val finalCat = tvGenreId.ifEmpty { genreId.ifEmpty { categoryId } }
+        val catName = genreMap[finalCat] ?: genreName
+        val hasArchive = tvArchive == "1" || tvArchive.equals("true", true) || tvArchiveDur > 0
+        val archHours = when {
+            !hasArchive -> 0
+            tvArchiveDur <= 0 -> 72
+            tvArchiveDur <= 14 -> tvArchiveDur * 24
+            else -> tvArchiveDur
+        }
+        return ChannelItem(
+            serverId = serverId,
+            id = finalId,
+            name = finalName,
+            categoryId = finalCat,
+            categoryIds = if (finalCat.isNotEmpty()) listOf(finalCat) else emptyList(),
+            categoryName = catName,
+            logoUrl = resolveAbsoluteUrl(logo.ifEmpty { logoUri }),
+            cmd = finalCmd,
+            tvgName = finalName,
+            countryHint = ChannelNormalizer.detectCountry(finalName, catName, ""),
+            isSports = ChannelNormalizer.isSportsChannel(finalName, catName),
+            hasArchive = hasArchive,
+            archiveHours = archHours
+        )
+    }
+
+    private fun streamChannelsContainer(reader: JsonReader, out: ArrayList<ChannelItem>, seen: HashSet<String>) {
+        when (reader.peek()) {
+            JsonToken.BEGIN_ARRAY -> {
+                reader.beginArray()
+                while (reader.hasNext()) {
+                    if (reader.peek() == JsonToken.BEGIN_OBJECT) {
+                        readChannelFromJsonReader(reader)?.let { ch ->
+                            if (seen.add(ch.id)) out.add(ch)
+                        }
+                    } else {
+                        reader.skipValue()
+                    }
+                }
+                reader.endArray()
+            }
+            JsonToken.BEGIN_OBJECT -> {
+                reader.beginObject()
+                while (reader.hasNext()) {
+                    val key = reader.nextName()
+                    if (key == "js" || key == "data") {
+                        streamChannelsContainer(reader, out, seen)
+                    } else if (reader.peek() == JsonToken.BEGIN_OBJECT) {
+                        readChannelFromJsonReader(reader)?.let { ch ->
+                            if (seen.add(ch.id)) out.add(ch)
+                        }
+                    } else {
+                        reader.skipValue()
+                    }
+                }
+                reader.endObject()
+            }
+            else -> reader.skipValue()
+        }
+    }
+
+    private suspend fun fetchAllChannelsStreaming(): List<ChannelItem> = withContext(Dispatchers.IO) {
+        val reqBuilder = Request.Builder().url(buildApiUrl("itv", "get_all_channels"))
+        for ((k, v) in buildHeaders()) reqBuilder.header(k, v)
+        SharedHttp.noRedirectLongClient.newCall(reqBuilder.build()).execute().use { resp ->
+            absorbSetCookies(resp.headers("Set-Cookie"))
+            if (resp.code >= 300) {
+                lastDiagError = "HTTP ${resp.code} on get_all_channels"
+                return@use emptyList()
+            }
+            val body = resp.body ?: return@use emptyList()
+            val out = ArrayList<ChannelItem>()
+            val seen = HashSet<String>()
+            val reader = JsonReader(InputStreamReader(body.byteStream(), Charsets.UTF_8))
+            reader.isLenient = true
+            try {
+                streamChannelsContainer(reader, out, seen)
+            } catch (_: Throwable) {
+            } finally {
+                runCatching { reader.close() }
+            }
+            out
+        }
+    }
+
     private suspend fun loadAllLiveChannels(): List<ChannelItem> {
-        var bulkRows = runCatching { extractArray(callJs("itv", "get_all_channels")) }.getOrDefault(emptyList())
-        if (bulkRows.isEmpty()) {
+        var streamed = runCatching { fetchAllChannelsStreaming() }.getOrDefault(emptyList())
+        if (streamed.isEmpty()) {
             refreshSession()
-            bulkRows = runCatching { extractArray(callJs("itv", "get_all_channels")) }.getOrDefault(emptyList())
+            streamed = runCatching { fetchAllChannelsStreaming() }.getOrDefault(emptyList())
         }
-        if (bulkRows.isNotEmpty()) {
-            val mapped = bulkRows.mapNotNull { mapChannel(it, "") }
-            if (mapped.isNotEmpty()) return mapped
-        }
+        if (streamed.isNotEmpty()) return streamed
 
         val list = ArrayList<ChannelItem>()
         val seen = HashSet<String>()
@@ -828,34 +1053,48 @@ class StalkerProvider(
             .take(150)
     }
 
+    private fun isFlagTrue(r: JSONObject, key: String): Boolean {
+        val s = r.optString(key, "0").trim()
+        return s == "1" || s.equals("true", true)
+    }
+
     private fun isRowValidSeasonForSeries(r: JSONObject, seriesId: String): Boolean {
+        val baseId = seriesId.substringBefore(':').trim()
         val vid = r.optString("video_id", r.optString("movie_id", "")).trim()
-        if (vid.isNotEmpty() && vid != seriesId) return false
-        if (r.optString("is_season", "0") == "1" || r.optInt("is_season", 0) == 1) return true
-        if (vid.isNotEmpty() && vid == seriesId) return true
+        if (vid.isNotEmpty() && vid != seriesId && vid != baseId) return false
+        if (isFlagTrue(r, "is_season") || isFlagTrue(r, "is_episode")) return true
+        if (vid.isNotEmpty() && (vid == seriesId || vid == baseId)) return true
         val rid = r.optString("id", "").trim()
-        if (rid.startsWith("$seriesId:") || rid == seriesId) return true
-        if (r.optJSONArray("series") != null && r.optJSONArray("series")!!.length() > 0 && !r.has("category_id")) return true
+        if (rid.startsWith("$seriesId:") || rid.startsWith("$baseId:") || rid == seriesId || rid == baseId) return true
+        val serArr = r.optJSONArray("series")
+        if (serArr != null && serArr.length() > 0) return true
         val nameLow = r.optString("name", r.optString("title", "")).lowercase(Locale.ROOT)
-        if (nameLow.contains("season") || nameLow.contains("עונה") || Regex("^s\\d{1,2}\\b").containsMatchIn(nameLow)) {
-            if (!r.has("rating_imdb") || vid == seriesId || rid.startsWith("$seriesId:")) return true
+        if (nameLow.contains("season") || nameLow.contains("עונה") || nameLow.contains("episode") || nameLow.contains("פרק") || Regex("^s\\d{1,2}\\b").containsMatchIn(nameLow)) {
+            return true
         }
         return false
     }
 
     private fun isLikelyCatalogDump(rows: List<JSONObject>, targetMovieId: String): Boolean {
         if (rows.isEmpty()) return false
-        // If any row explicitly points to our targetMovieId, it's NOT a catalog dump
+        val baseId = targetMovieId.substringBefore(':').trim()
+        // If ANY row explicitly looks like a season, episode, or belongs to our target series -> NEVER a catalog dump!
         if (rows.any { r ->
                 val v = r.optString("video_id", r.optString("movie_id", "")).trim()
                 val rid = r.optString("id", "").trim()
-                v == targetMovieId || rid.startsWith("$targetMovieId:") || r.optString("is_season", "0") == "1" || r.optString("is_episode", "0") == "1"
+                val nameLow = r.optString("name", r.optString("title", "")).lowercase(Locale.ROOT)
+                val hasSeriesList = (r.optJSONArray("series")?.length() ?: 0) > 0
+                v == targetMovieId || v == baseId ||
+                    rid.startsWith("$targetMovieId:") || rid.startsWith("$baseId:") ||
+                    isFlagTrue(r, "is_season") || isFlagTrue(r, "is_episode") ||
+                    hasSeriesList ||
+                    nameLow.startsWith("season ") || nameLow.contains("עונה") ||
+                    Regex("^s\\d{1,2}(\\s|e\\d|$)").containsMatchIn(nameLow)
             }
         ) return false
-        // Catalog dumps have multiple items with category_id / screenshot_uri / rating_imdb and unrelated IDs
         val catalogLikeCount = rows.count { r ->
             val rid = r.optString("id", "").trim()
-            rid != targetMovieId && (r.has("category_id") || r.has("screenshot_uri") || r.has("rating_imdb"))
+            rid != targetMovieId && rid != baseId && (r.has("category_id") || r.has("screenshot_uri") || r.has("rating_imdb"))
         }
         return catalogLikeCount >= 2 && catalogLikeCount * 2 >= rows.size
     }
@@ -918,25 +1157,40 @@ class StalkerProvider(
     override suspend fun getSeasons(series: SeriesItem): List<SeasonItem> {
         val modules = if (seriesUsesVodModule) listOf("vod", "series") else listOf("series", "vod")
 
+        val idCandidates = LinkedHashSet<String>().apply {
+            add(series.id)
+            val baseId = series.id.substringBefore(':').trim()
+            if (baseId.isNotEmpty()) add(baseId)
+        }.toList()
+
         suspend fun fetchSeasonRows(): List<JSONObject> {
             for (mod in modules) {
-                val collected = ArrayList<JSONObject>()
-                val seenIds = HashSet<String>()
-                for (page in 1..4) {
-                    val cand = runCatching {
-                        extractArray(callJs(mod, "get_ordered_list", "movie_id" to series.id, "season_id" to "0", "episode_id" to "0", "p" to page.toString(), "sortby" to "added"))
-                    }.getOrDefault(emptyList())
-                    if (cand.isEmpty() || isLikelyCatalogDump(cand, series.id)) break
-                    var added = 0
-                    for (r in cand) {
-                        val key = r.optString("id", "") + "|" + r.optString("name", r.optString("title", ""))
-                        if (seenIds.add(key)) { collected.add(r); added++ }
+                for (movieIdParam in idCandidates) {
+                    val paramSets = listOf(
+                        arrayOf("movie_id" to movieIdParam, "season_id" to "0", "episode_id" to "0", "sortby" to "added"),
+                        arrayOf("category" to series.categoryId.ifBlank { "*" }, "movie_id" to movieIdParam, "season_id" to "0", "episode_id" to "0", "sortby" to "added"),
+                        arrayOf("movie_id" to movieIdParam, "season_id" to "0", "episode_id" to "0")
+                    )
+                    for (baseArgs in paramSets) {
+                        val collected = ArrayList<JSONObject>()
+                        val seenIds = HashSet<String>()
+                        for (page in 1..4) {
+                            val cand = runCatching {
+                                extractArray(callJs(mod, "get_ordered_list", *baseArgs, "p" to page.toString()))
+                            }.getOrDefault(emptyList())
+                            if (cand.isEmpty() || isLikelyCatalogDump(cand, movieIdParam)) break
+                            var added = 0
+                            for (r in cand) {
+                                val key = r.optString("id", "") + "|" + r.optString("name", r.optString("title", ""))
+                                if (seenIds.add(key)) { collected.add(r); added++ }
+                            }
+                            if (added == 0 || cand.size < 14) break
+                        }
+                        if (collected.isNotEmpty()) {
+                            if (mod == "vod") seriesUsesVodModule = true
+                            return collected
+                        }
                     }
-                    if (added == 0 || cand.size < 14) break
-                }
-                if (collected.isNotEmpty()) {
-                    if (mod == "vod") seriesUsesVodModule = true
-                    return collected
                 }
             }
             return emptyList()
@@ -989,6 +1243,16 @@ class StalkerProvider(
                     preloadedEpisodes = preloaded
                 )
             )
+        }
+
+        if (out.isEmpty()) {
+            val inlineEps = synchronized(knownSeriesInlineEpisodes) {
+                knownSeriesInlineEpisodes[series.id] ?: knownSeriesInlineEpisodes[series.id.substringBefore(':')]
+            }
+            if (!inlineEps.isNullOrEmpty()) {
+                out.add(SeasonItem(id = "1", seasonNumber = 1, name = "Season 1 (${inlineEps.size})", cmd = series.cmd.trim(), preloadedEpisodes = inlineEps))
+                return out
+            }
         }
 
         if (out.isEmpty() && series.cmd.isNotBlank()) {
@@ -1097,6 +1361,12 @@ class StalkerProvider(
             (seriesStr.isNotEmpty() && seriesStr != "[]" && seriesStr != "0" && seriesStr != "false") ||
             catLow.contains("series") || catLow.contains("tv show") || catLow.contains("tv-show") || catLow.contains("סדרות")
 
+        if (detectedSeries) {
+            val inlineEps = parsePreloadedEpisodesFromRow(id, "1", 1, r.optString("cmd", "").trim(), r)
+            if (inlineEps.isNotEmpty()) {
+                synchronized(knownSeriesInlineEpisodes) { knownSeriesInlineEpisodes[id] = inlineEps }
+            }
+        }
         return VodItem(
             serverId = serverId,
             id = id,
@@ -1131,6 +1401,10 @@ class StalkerProvider(
             r.optString("alias", ""),
             fallback = "Series #$id"
         )
+        val inlineEps = parsePreloadedEpisodesFromRow(id, "1", 1, r.optString("cmd", "").trim(), r)
+        if (inlineEps.isNotEmpty()) {
+            synchronized(knownSeriesInlineEpisodes) { knownSeriesInlineEpisodes[id] = inlineEps }
+        }
         return SeriesItem(
             serverId = serverId,
             id = id,

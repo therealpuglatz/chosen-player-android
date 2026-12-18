@@ -559,7 +559,7 @@ fun SeriesDetailsDialog(
                     if (meta.isNotBlank()) {
                         Text(meta, color = RoyalGoldLight, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                     }
-                    if (plot.isNotBlank()) {
+                    if (plot.isNotBlank() && !plot.trim().equals("N/A", ignoreCase = true)) {
                         Text(plot, color = TextSecondary, fontSize = 13.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
                     } else if (loadingImdb) {
                         Text(Loc.t("Loading IMDb info...", lang), color = TextMuted, fontSize = 12.sp)

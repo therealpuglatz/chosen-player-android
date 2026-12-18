@@ -17,6 +17,16 @@ object SharedHttp {
         .readTimeout(95, TimeUnit.SECONDS)
         .build()
 
+    val noRedirectClient: OkHttpClient = client.newBuilder()
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
+
+    val noRedirectLongClient: OkHttpClient = longReadClient.newBuilder()
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
+
     fun isBadPlaceholderTitle(s: String): Boolean {
         val t = s.trim()
         if (t.isEmpty()) return true
