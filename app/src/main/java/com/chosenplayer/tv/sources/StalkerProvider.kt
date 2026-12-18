@@ -47,7 +47,13 @@ class StalkerProvider(
     private val knownSeries = LinkedHashMap<String, SeriesItem>()
     private val knownSeriesInlineEpisodes = LinkedHashMap<String, List<EpisodeItem>>()
     @Volatile private var seriesUsesVodModule: Boolean = false
-    @Volatile private var lastDiagError: String = "" 
+    @Volatile private var lastDiagError: String = ""
+    private val recipeLock = Any()
+    private var learnedVodVariant: Int = -1
+    private var learnedEpVariant: Int = -1
+    private var learnedEpModule: String = ""
+    private var learnedVodUsesFileLookup: Boolean = false
+    private var learnedEpUsesFileLookup: Boolean = false
 
     companion object {
         private const val MAG_UA = "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 MAG250 stbapp ver: 4 rev: 1812"
@@ -170,10 +176,25 @@ class StalkerProvider(
     }
 
     private suspend fun callJs(type: String, action: String, vararg params: Pair<String, String>): Any? =
+        callJsWithClient(
+            if (action == "get_all_channels") SharedHttp.noRedirectLongClient else SharedHttp.noRedirectClient,
+            type,
+            action,
+            *params
+        )
+
+    private suspend fun callJsFast(type: String, action: String, vararg params: Pair<String, String>): Any? =
+        callJsWithClient(SharedHttp.noRedirectFastClient, type, action, *params)
+
+    private suspend fun callJsWithClient(
+        httpClient: okhttp3.OkHttpClient,
+        type: String,
+        action: String,
+        vararg params: Pair<String, String>
+    ): Any? =
         withContext(Dispatchers.IO) {
             val reqBuilder = Request.Builder().url(buildApiUrl(type, action, *params))
             for ((k, v) in buildHeaders()) reqBuilder.header(k, v)
-            val httpClient = if (action == "get_all_channels") SharedHttp.noRedirectLongClient else SharedHttp.noRedirectClient
             httpClient.newCall(reqBuilder.build()).execute().use { resp ->
                 absorbSetCookies(resp.headers("Set-Cookie"))
                 if (resp.code >= 300) {
@@ -1420,41 +1441,91 @@ class StalkerProvider(
         )
     }
 
-    private suspend fun tryCreateLink(type: String, cmd: String, seriesNum: String = ""): String {
-        val cleanCmd = cmd.trim()
-        if (cleanCmd.isEmpty()) return ""
+    private fun hasStreamAuthToken(url: String): Boolean {
+        if (url.isBlank()) return false
+        return Regex("[?&](?:token|play_token|signature|sig|hdnea|hdnts|auth_token|wmsAuthSign)=", RegexOption.IGNORE_CASE)
+            .containsMatchIn(url)
+    }
 
-        val attempts: List<Array<Pair<String, String>>> = listOf(
-            arrayOf(
+    private suspend fun tryCreateLink(type: String, cmd: String, seriesNum: String = ""): String {
+        val (url, _) = tryCreateLinkScored(type, cmd, seriesNum, isEpisode = seriesNum.isNotEmpty(), maxVariants = 4, fast = false)
+        return url
+    }
+
+    private suspend fun tryCreateLinkScored(
+        type: String,
+        cmd: String,
+        seriesNum: String,
+        isEpisode: Boolean,
+        maxVariants: Int = 3,
+        fast: Boolean = true,
+        deadlineMs: Long = Long.MAX_VALUE
+    ): Pair<String, Int> {
+        val cleanCmd = cmd.trim()
+        if (cleanCmd.isEmpty() || System.currentTimeMillis() >= deadlineMs) return "" to -1
+
+        val variants = ArrayList<Pair<Int, Array<Pair<String, String>>>>()
+        variants.add(
+            0 to arrayOf(
                 "cmd" to cleanCmd,
                 "series" to seriesNum,
                 "forced_storage" to "0",
                 "disable_ad" to "0",
                 "download" to "0",
                 "force_ch_link_check" to "0"
-            ),
-            arrayOf(
+            )
+        )
+        variants.add(
+            1 to arrayOf(
                 "cmd" to cleanCmd,
                 "series" to seriesNum,
                 "forced_storage" to "undefined",
                 "disable_ad" to "0",
                 "download" to "0"
-            ),
-            if (seriesNum.isNotEmpty()) arrayOf("cmd" to cleanCmd, "series" to seriesNum)
-            else arrayOf("cmd" to cleanCmd)
+            )
         )
+        if (isEpisode && seriesNum.isNotEmpty()) {
+            // Ministra v5 portals (e.g. zen4k) often reject non-empty series param once cmd already points to a specific episode file
+            variants.add(
+                2 to arrayOf(
+                    "cmd" to cleanCmd,
+                    "series" to "",
+                    "forced_storage" to "0",
+                    "disable_ad" to "0",
+                    "download" to "0",
+                    "force_ch_link_check" to "0"
+                )
+            )
+            variants.add(3 to arrayOf("cmd" to cleanCmd, "series" to seriesNum))
+        }
+        variants.add(4 to arrayOf("cmd" to cleanCmd))
 
-        for (args in attempts) {
-            val js = runCatching { callJs(type, "create_link", *args) }.getOrNull() ?: continue
+        val preferred = synchronized(recipeLock) { if (isEpisode) learnedEpVariant else learnedVodVariant }
+        if (preferred >= 0) {
+            val idx = variants.indexOfFirst { it.first == preferred }
+            if (idx > 0) {
+                val picked = variants.removeAt(idx)
+                variants.add(0, picked)
+            }
+        }
+
+        var tries = 0
+        for ((varIdx, args) in variants) {
+            if (tries >= maxVariants || System.currentTimeMillis() >= deadlineMs) break
+            tries++
+            val js = runCatching {
+                if (fast) callJsFast(type, "create_link", *args)
+                else callJs(type, "create_link", *args)
+            }.getOrNull() ?: continue
             val raw = when (js) {
                 is JSONObject -> js.optString("cmd", "").trim().ifEmpty { js.optString("url", "").trim() }
                 is String -> js.trim()
                 else -> ""
             }
             val url = extractHttpUrl(raw)
-            if (url.isNotEmpty()) return url
+            if (url.isNotEmpty()) return url to varIdx
         }
-        return ""
+        return "" to -1
     }
 
     private fun extractHttpUrl(raw: String): String {
@@ -1556,149 +1627,321 @@ class StalkerProvider(
         }.getOrDefault("")
     }
 
+    suspend fun resolveVodForceFresh(item: VodItem): Pair<String, Map<String, String>> {
+        refreshSession()
+        return resolveVodUrl(item)
+    }
+
+    suspend fun resolveEpisodeForceFresh(episode: EpisodeItem): Pair<String, Map<String, String>> {
+        refreshSession()
+        return resolveEpisodeUrl(episode)
+    }
+
     override suspend fun resolveVodUrl(item: VodItem): Pair<String, Map<String, String>> {
-        val headers = buildStreamHeaders()
+        val startMs = System.currentTimeMillis()
+        var deadlineMs = startMs + 14_000L
+        var unsignedFallback = ""
+        val baseId = item.id.substringBefore(':').trim()
+        val preferFileLookup = synchronized(recipeLock) { learnedVodUsesFileLookup }
 
-        suspend fun resolveAttempt(): String {
+        fun rememberUnsigned(raw: String) {
+            if (unsignedFallback.isNotEmpty() || raw.isBlank()) return
+            val d = extractHttpUrl(raw).ifEmpty { tryDecodeBase64CmdUrl(raw) }
+            if (d.isNotEmpty()) unsignedFallback = d
+        }
+
+        suspend fun tryRawCmd(isRetry: Boolean): String {
             val rawCmd = item.cmd.trim()
-            val isConcreteFileOrUrlCmd = rawCmd.contains("http://", ignoreCase = true) ||
-                rawCmd.contains("https://", ignoreCase = true) ||
-                rawCmd.contains("/media/file_", ignoreCase = true) ||
-                (rawCmd.length >= 16 && !rawCmd.contains('/') && !rawCmd.contains(' '))
-
-            // 1. If the movie row already carries a concrete stream/file/base64 cmd (e.g. classic /c/ portals), resolve it directly!
-            if (isConcreteFileOrUrlCmd) {
-                val u = tryCreateLink("vod", rawCmd, "")
-                if (u.isNotEmpty()) return u
-                val direct = extractHttpUrl(rawCmd)
-                if (direct.isNotEmpty()) return direct
-                val b64 = tryDecodeBase64CmdUrl(rawCmd)
-                if (b64.isNotEmpty()) return b64
+            if (rawCmd.isEmpty() || System.currentTimeMillis() >= deadlineMs) return ""
+            rememberUnsigned(rawCmd)
+            val (u, winVar) = tryCreateLinkScored("vod", rawCmd, "", isEpisode = false, maxVariants = if (isRetry) 2 else 3, fast = true, deadlineMs = deadlineMs)
+            if (u.isNotEmpty()) {
+                synchronized(recipeLock) { learnedVodVariant = winVar; learnedVodUsesFileLookup = false }
+                return u
             }
-
-            // 2. Ministra v5.x (/stalker_portal/c) official STB flow: query file list via movie_id BEFORE guessing /media/file_<movie_id>.mpg!
-            val fileRows = runCatching {
-                extractArray(callJs("vod", "get_ordered_list", "movie_id" to item.id, "season_id" to "0", "episode_id" to "0", "p" to "1"))
-            }.getOrDefault(emptyList())
-
-            if (fileRows.isNotEmpty() && !isLikelyCatalogDump(fileRows, item.id)) {
-                val matchingFiles = fileRows.filter { r ->
-                    val vId = r.optString("video_id", r.optString("movie_id", "")).trim()
-                    val rId = r.optString("id", "").trim()
-                    (vId.isEmpty() || vId == item.id) && (
-                        vId == item.id ||
-                            rId == item.id ||
-                            rId.startsWith("${item.id}:") ||
-                            r.optString("is_file", "0") == "1" ||
-                            r.optInt("is_file", 0) == 1 ||
-                            (!r.has("category_id") && !r.has("screenshot_uri")) ||
-                            (fileRows.size == 1 && !r.has("category_id"))
-                        )
-                }
-                for (row in matchingFiles) {
-                    val fCmd = row.optString("cmd", "").trim()
-                    val fId = row.optString("id", "").trim()
-                    if (fCmd.isNotEmpty()) {
-                        val u = tryCreateLink("vod", fCmd, "")
-                        if (u.isNotEmpty()) return u
-                        val direct = extractHttpUrl(fCmd)
-                        if (direct.isNotEmpty()) return direct
-                        val b64 = tryDecodeBase64CmdUrl(fCmd)
-                        if (b64.isNotEmpty()) return b64
-                    }
-                    if (fId.isNotEmpty()) {
-                        val u = tryCreateLink("vod", "/media/file_$fId.mpg", "")
-                        if (u.isNotEmpty()) return u
-                    }
-                }
-            }
-
-            // 3. Try rawCmd if it was a non-file container cmd (like /media/12345.mpg)
-            if (rawCmd.isNotEmpty() && !isConcreteFileOrUrlCmd) {
-                val u = tryCreateLink("vod", rawCmd, "")
-                if (u.isNotEmpty()) return u
-                val direct = extractHttpUrl(rawCmd)
-                if (direct.isNotEmpty()) return direct
-            }
-
-            // 4. Classic Stalker fallback using movie_id directly
-            if (item.id.isNotBlank()) {
-                val u = tryCreateLink("vod", "/media/file_${item.id}.mpg", "")
-                if (u.isNotEmpty()) return u
-            }
-
             return ""
         }
 
-        var url = resolveAttempt()
-        if (url.isEmpty()) {
-            refreshSession()
-            url = resolveAttempt()
+        suspend fun tryFileLookup(isRetry: Boolean): String {
+            if (item.id.isBlank() || System.currentTimeMillis() >= deadlineMs) return ""
+            val idCandidates = LinkedHashSet<String>().apply {
+                add(item.id)
+                if (baseId.isNotEmpty()) add(baseId)
+            }
+            for (mid in idCandidates) {
+                if (System.currentTimeMillis() >= deadlineMs) break
+                val fileRows = runCatching {
+                    extractArray(callJsFast("vod", "get_ordered_list", "movie_id" to mid, "season_id" to "0", "episode_id" to "0", "p" to "1"))
+                }.getOrDefault(emptyList())
+                if (fileRows.isEmpty() || isLikelyCatalogDump(fileRows, mid)) continue
+
+                val matchingFiles = fileRows.filter { r ->
+                    val vId = r.optString("video_id", r.optString("movie_id", "")).trim()
+                    val rId = r.optString("id", "").trim()
+                    (vId.isEmpty() || vId == item.id || vId == baseId) && (
+                        vId == item.id || vId == baseId ||
+                            rId == item.id || rId == baseId ||
+                            rId.startsWith("$mid:") ||
+                            isFlagTrue(r, "is_file") ||
+                            (!r.has("category_id") && !r.has("screenshot_uri")) ||
+                            (fileRows.size == 1 && !r.has("category_id"))
+                        )
+                }.ifEmpty { fileRows }
+
+                for (row in matchingFiles.take(2)) {
+                    if (System.currentTimeMillis() >= deadlineMs) break
+                    val fCmd = row.optString("cmd", "").trim()
+                    val fId = row.optString("id", "").trim()
+                    if (fCmd.isNotEmpty()) {
+                        rememberUnsigned(fCmd)
+                        val (u, winVar) = tryCreateLinkScored("vod", fCmd, "", isEpisode = false, maxVariants = if (isRetry) 2 else 3, fast = true, deadlineMs = deadlineMs)
+                        if (u.isNotEmpty()) {
+                            synchronized(recipeLock) { learnedVodVariant = winVar; learnedVodUsesFileLookup = true }
+                            return u
+                        }
+                    }
+                    if (fId.isNotEmpty() && System.currentTimeMillis() < deadlineMs) {
+                        val (u, winVar) = tryCreateLinkScored("vod", "/media/file_$fId.mpg", "", isEpisode = false, maxVariants = 2, fast = true, deadlineMs = deadlineMs)
+                        if (u.isNotEmpty()) {
+                            synchronized(recipeLock) { learnedVodVariant = winVar; learnedVodUsesFileLookup = true }
+                            return u
+                        }
+                    }
+                }
+            }
+            return ""
         }
-        if (url.isEmpty()) {
+
+        suspend fun runPass(isRetry: Boolean): String {
+            val rawCmd = item.cmd.trim()
+            val isConcrete = rawCmd.contains("http://", true) ||
+                rawCmd.contains("https://", true) ||
+                rawCmd.contains("/media/file_", true) ||
+                (rawCmd.length >= 16 && !rawCmd.contains('/') && !rawCmd.contains(' '))
+
+            if (preferFileLookup) {
+                val r1 = tryFileLookup(isRetry)
+                if (r1.isNotEmpty()) return r1
+                val r2 = tryRawCmd(isRetry)
+                if (r2.isNotEmpty()) return r2
+            } else {
+                if (isConcrete) {
+                    val r1 = tryRawCmd(isRetry)
+                    if (r1.isNotEmpty()) return r1
+                }
+                val r2 = tryFileLookup(isRetry)
+                if (r2.isNotEmpty()) return r2
+                if (rawCmd.isNotEmpty() && !isConcrete) {
+                    val r3 = tryRawCmd(isRetry)
+                    if (r3.isNotEmpty()) return r3
+                }
+            }
+
+            if (baseId.isNotBlank() && System.currentTimeMillis() < deadlineMs) {
+                val (u, winVar) = tryCreateLinkScored("vod", "/media/file_$baseId.mpg", "", isEpisode = false, maxVariants = 2, fast = true, deadlineMs = deadlineMs)
+                if (u.isNotEmpty()) {
+                    synchronized(recipeLock) { learnedVodVariant = winVar }
+                    return u
+                }
+            }
+            return ""
+        }
+
+        var resolved = runPass(isRetry = false)
+        val needRefresh = resolved.isEmpty() ||
+            (!hasStreamAuthToken(resolved) && resolved.equals(unsignedFallback, ignoreCase = true))
+        if (needRefresh && System.currentTimeMillis() - startMs < 11_000L) {
+            deadlineMs = System.currentTimeMillis() + 8_000L
+            refreshSession()
+            val refreshed = runPass(isRetry = true)
+            if (refreshed.isNotEmpty()) resolved = refreshed
+        }
+        if (resolved.isEmpty()) resolved = unsignedFallback
+        if (resolved.isEmpty()) {
             throw IllegalStateException("Portal did not return a playable VOD URL for ${item.name}")
         }
-        return url to headers
+        return resolved to buildStreamHeaders()
     }
 
     override suspend fun resolveEpisodeUrl(episode: EpisodeItem): Pair<String, Map<String, String>> {
-        val baseCmd = episode.cmd.trim().ifBlank { "/media/file_${episode.id}.mpg" }
+        val startMs = System.currentTimeMillis()
+        var deadlineMs = startMs + 15_000L
+        var unsignedFallback = ""
         val epNum = episode.episodeNumber.toString()
+        val isSyntheticEpId = episode.id.contains("_ep_") || episode.id.contains("_p")
+        val baseSeriesId = episode.seriesId.substringBefore(':').trim()
+        val baseSeasonId = episode.seasonId.substringBefore(':').trim()
 
-        suspend fun resolveAttempt(): String {
-            val primary = if (seriesUsesVodModule) "vod" else "series"
-            val secondary = if (seriesUsesVodModule) "series" else "vod"
-            if (episode.cmd.isNotBlank()) {
-                var u = tryCreateLink(primary, baseCmd, epNum)
-                if (u.isNotEmpty()) return u
-                u = tryCreateLink(secondary, baseCmd, epNum)
-                if (u.isNotEmpty()) return u
-                val direct = extractHttpUrl(baseCmd)
-                if (direct.isNotEmpty()) return direct
-                val b64 = tryDecodeBase64CmdUrl(baseCmd)
-                if (b64.isNotEmpty()) return b64
+        val (primary, preferFileLookup) = synchronized(recipeLock) {
+            val p = learnedEpModule.ifBlank { if (seriesUsesVodModule) "vod" else "series" }
+            p to learnedEpUsesFileLookup
+        }
+        val secondary = if (primary == "vod") "series" else "vod"
+        val modules = listOf(primary, secondary)
+
+        // Also look up cached parent series/vod cmd in case episode.cmd was blank
+        val parentSeriesCmd = synchronized(knownSeries) { knownSeries[episode.seriesId]?.cmd?.trim().orEmpty() }
+            .ifEmpty { synchronized(knownVod) { knownVod[episode.seriesId]?.cmd?.trim().orEmpty() } }
+
+        fun rememberUnsigned(raw: String) {
+            if (unsignedFallback.isNotEmpty() || raw.isBlank()) return
+            val d = extractHttpUrl(raw).ifEmpty { tryDecodeBase64CmdUrl(raw) }
+            if (d.isNotEmpty()) unsignedFallback = d
+        }
+
+        suspend fun tryRowsForCreateLink(mod: String, rows: List<JSONObject>, isRetry: Boolean): String {
+            for (r in rows.take(2)) {
+                if (System.currentTimeMillis() >= deadlineMs) break
+                val fCmd = r.optString("cmd", "").trim()
+                val fId = r.optString("id", "").trim()
+                if (fCmd.isNotEmpty()) {
+                    rememberUnsigned(fCmd)
+                    val (u, winVar) = tryCreateLinkScored(mod, fCmd, epNum, isEpisode = true, maxVariants = if (isRetry) 2 else 4, fast = true, deadlineMs = deadlineMs)
+                    if (u.isNotEmpty()) {
+                        synchronized(recipeLock) { learnedEpVariant = winVar; learnedEpModule = mod; learnedEpUsesFileLookup = true }
+                        return u
+                    }
+                }
+                if (fId.isNotEmpty() && System.currentTimeMillis() < deadlineMs) {
+                    val (u, winVar) = tryCreateLinkScored(mod, "/media/file_$fId.mpg", epNum, isEpisode = true, maxVariants = 3, fast = true, deadlineMs = deadlineMs)
+                    if (u.isNotEmpty()) {
+                        synchronized(recipeLock) { learnedEpVariant = winVar; learnedEpModule = mod; learnedEpUsesFileLookup = true }
+                        return u
+                    }
+                }
             }
-            if (episode.seriesId.isNotBlank() && episode.seasonId.isNotBlank() && episode.id.isNotBlank()) {
-                for (mod in listOf(primary, secondary)) {
-                    val fRows = runCatching {
-                        extractArray(callJs(mod, "get_ordered_list", "movie_id" to episode.seriesId, "season_id" to episode.seasonId, "episode_id" to episode.id, "p" to "1"))
-                    }.getOrDefault(emptyList())
-                    if (fRows.isNotEmpty() && !isLikelyCatalogDump(fRows, episode.seriesId)) {
-                        for (r in fRows) {
-                            val fCmd = r.optString("cmd", "").trim()
-                            val fId = r.optString("id", "").trim()
-                            if (fCmd.isNotEmpty()) {
-                                val u = tryCreateLink(mod, fCmd, epNum)
+            return ""
+        }
+
+        suspend fun tryEpFileLookup(isRetry: Boolean): String {
+            if (episode.seriesId.isBlank() || System.currentTimeMillis() >= deadlineMs) return ""
+            val mods = if (isRetry) listOf(primary) else modules
+            val movieIds = LinkedHashSet<String>().apply {
+                add(episode.seriesId)
+                if (baseSeriesId.isNotEmpty()) add(baseSeriesId)
+            }
+            val seasonIds = LinkedHashSet<String>().apply {
+                if (episode.seasonId.isNotBlank()) add(episode.seasonId)
+                if (baseSeasonId.isNotBlank()) add(baseSeasonId)
+                if (isEmpty()) add(episode.seasonNumber.toString())
+            }
+            val epIds = LinkedHashSet<String>().apply {
+                if (episode.id.isNotBlank() && !isSyntheticEpId) add(episode.id)
+                add(epNum)
+            }
+
+            for (mod in mods) {
+                for (mid in movieIds) {
+                    for (sid in seasonIds) {
+                        if (System.currentTimeMillis() >= deadlineMs) break
+                        // 1. Direct episode_id -> file row lookup (Ministra v5 / zen4k)
+                        for (eid in epIds) {
+                            if (System.currentTimeMillis() >= deadlineMs) break
+                            val fRows = runCatching {
+                                extractArray(callJsFast(mod, "get_ordered_list", "movie_id" to mid, "season_id" to sid, "episode_id" to eid, "p" to "1"))
+                            }.getOrDefault(emptyList())
+                            if (fRows.isNotEmpty() && !isLikelyCatalogDump(fRows, mid)) {
+                                val u = tryRowsForCreateLink(mod, fRows, isRetry)
                                 if (u.isNotEmpty()) return u
-                                val d = extractHttpUrl(fCmd)
-                                if (d.isNotEmpty()) return d
-                                val b64 = tryDecodeBase64CmdUrl(fCmd)
-                                if (b64.isNotEmpty()) return b64
                             }
-                            if (fId.isNotEmpty()) {
-                                val u = tryCreateLink(mod, "/media/file_$fId.mpg", epNum)
-                                if (u.isNotEmpty()) return u
+                        }
+                        // 2. Season episodes listing (episode_id=0) -> find matching episode number -> get its file/cmd!
+                        if (System.currentTimeMillis() < deadlineMs) {
+                            val epRows = runCatching {
+                                extractArray(callJsFast(mod, "get_ordered_list", "movie_id" to mid, "season_id" to sid, "episode_id" to "0", "p" to "1"))
+                            }.getOrDefault(emptyList())
+                            if (epRows.isNotEmpty() && !isLikelyCatalogDump(epRows, mid)) {
+                                val matched = epRows.firstOrNull { r ->
+                                    val n = r.optInt("series_number", r.optInt("episode", r.optInt("episode_number", -1)))
+                                    n == episode.episodeNumber || r.optString("id", "").trim() == episode.id
+                                }
+                                if (matched != null) {
+                                    val u = tryRowsForCreateLink(mod, listOf(matched), isRetry)
+                                    if (u.isNotEmpty()) return u
+                                    val realEpId = matched.optString("id", "").trim()
+                                    if (realEpId.isNotEmpty() && realEpId != episode.id && System.currentTimeMillis() < deadlineMs) {
+                                        val fRows2 = runCatching {
+                                            extractArray(callJsFast(mod, "get_ordered_list", "movie_id" to mid, "season_id" to sid, "episode_id" to realEpId, "p" to "1"))
+                                        }.getOrDefault(emptyList())
+                                        if (fRows2.isNotEmpty() && !isLikelyCatalogDump(fRows2, mid)) {
+                                            val u2 = tryRowsForCreateLink(mod, fRows2, isRetry)
+                                            if (u2.isNotEmpty()) return u2
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
-            if (episode.id.isNotBlank()) {
-                var u = tryCreateLink(primary, "/media/file_${episode.id}.mpg", epNum)
-                if (u.isNotEmpty()) return u
-                u = tryCreateLink(secondary, "/media/file_${episode.id}.mpg", epNum)
-                if (u.isNotEmpty()) return u
-            }
-            return extractHttpUrl(baseCmd)
+            return ""
         }
 
-        var url = resolveAttempt()
-        if (url.isEmpty()) {
-            refreshSession()
-            url = resolveAttempt()
+        suspend fun tryEpRawCmd(isRetry: Boolean): String {
+            val cmdCandidates = LinkedHashSet<String>().apply {
+                if (episode.cmd.isNotBlank()) add(episode.cmd.trim())
+                if (parentSeriesCmd.isNotBlank()) add(parentSeriesCmd)
+            }
+            if (cmdCandidates.isEmpty() || System.currentTimeMillis() >= deadlineMs) return ""
+            val mods = if (isRetry) listOf(primary) else modules
+            for (rawCmd in cmdCandidates) {
+                rememberUnsigned(rawCmd)
+                for (mod in mods) {
+                    if (System.currentTimeMillis() >= deadlineMs) break
+                    val (u, winVar) = tryCreateLinkScored(mod, rawCmd, epNum, isEpisode = true, maxVariants = if (isRetry) 2 else 4, fast = true, deadlineMs = deadlineMs)
+                    if (u.isNotEmpty()) {
+                        synchronized(recipeLock) { learnedEpVariant = winVar; learnedEpModule = mod; learnedEpUsesFileLookup = false }
+                        return u
+                    }
+                }
+            }
+            return ""
         }
-        if (url.isEmpty()) throw IllegalStateException("Portal did not return a playable episode URL")
-        return url to buildStreamHeaders()
+
+        suspend fun runPass(isRetry: Boolean): String {
+            if (preferFileLookup || isSyntheticEpId || episode.cmd.isBlank()) {
+                val r1 = tryEpFileLookup(isRetry)
+                if (r1.isNotEmpty()) return r1
+                val r2 = tryEpRawCmd(isRetry)
+                if (r2.isNotEmpty()) return r2
+            } else {
+                val r1 = tryEpRawCmd(isRetry)
+                if (r1.isNotEmpty()) return r1
+                val r2 = tryEpFileLookup(isRetry)
+                if (r2.isNotEmpty()) return r2
+            }
+
+            // Classic /media/file_<id>.mpg fallbacks (try real episode id, then parent series id with series=epNum!)
+            val fileIdCandidates = LinkedHashSet<String>().apply {
+                if (episode.id.isNotBlank() && !isSyntheticEpId) add(episode.id.substringBefore(':'))
+                if (baseSeriesId.isNotBlank()) add(baseSeriesId)
+            }
+            val mods = if (isRetry) listOf(primary) else modules
+            for (fid in fileIdCandidates) {
+                for (mod in mods) {
+                    if (System.currentTimeMillis() >= deadlineMs) break
+                    val (u, winVar) = tryCreateLinkScored(mod, "/media/file_$fid.mpg", epNum, isEpisode = true, maxVariants = 3, fast = true, deadlineMs = deadlineMs)
+                    if (u.isNotEmpty()) {
+                        synchronized(recipeLock) { learnedEpVariant = winVar; learnedEpModule = mod }
+                        return u
+                    }
+                }
+            }
+            return ""
+        }
+
+        var resolved = runPass(isRetry = false)
+        val needRefresh = resolved.isEmpty() ||
+            (!hasStreamAuthToken(resolved) && resolved.equals(unsignedFallback, ignoreCase = true))
+        if (needRefresh && System.currentTimeMillis() - startMs < 11_000L) {
+            deadlineMs = System.currentTimeMillis() + 8_000L
+            refreshSession()
+            val refreshed = runPass(isRetry = true)
+            if (refreshed.isNotEmpty()) resolved = refreshed
+        }
+        if (resolved.isEmpty()) resolved = unsignedFallback
+        if (resolved.isEmpty()) throw IllegalStateException("Portal did not return a playable episode URL")
+        return resolved to buildStreamHeaders()
     }
 
     override suspend fun getRadioChannels(): List<ChannelItem> {

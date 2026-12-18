@@ -193,6 +193,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var seriesLoadJob: Job? = null
     var onRequestPip: (() -> Unit)? = null
     private var live405RetriedKey: String = ""
+    private var vod403RetriedKey: String = ""
     private var playbackJob: Job? = null
     private var vodSuggestJob: Job? = null
     private var seriesSuggestJob: Job? = null
@@ -227,6 +228,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
         player.onLiveHttpErrorFallback = { httpCode ->
             handleLiveHttpErrorFallback(httpCode)
+        }
+        player.onVodHttpErrorFallback = { httpCode ->
+            handleVodHttpErrorFallback(httpCode)
         }
         val loadedGroups = storage.loadCustomGroups()
         val loadedHiddenCats = storage.loadHiddenCategories()
@@ -1501,6 +1505,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun playVod(item: VodItem, startPositionMs: Long = 0L) {
         val prov = providers[item.serverId] ?: return
+        vod403RetriedKey = "" 
         val srv = _ui.value.servers.firstOrNull { it.profile.id == item.serverId }
         val wasPlaying = player.state.value.isPlaying || _ui.value.previewingChannelKey != null
         playbackJob?.cancel()
@@ -1753,6 +1758,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun playEpisode(series: SeriesItem, ep: EpisodeItem, startPositionMs: Long = 0L) {
         val prov = providers[ep.serverId] ?: return
+        vod403RetriedKey = "" 
         val srv = _ui.value.servers.firstOrNull { it.profile.id == ep.serverId }
         val wasPlaying = player.state.value.isPlaying || _ui.value.previewingChannelKey != null
         val epTitle = "${series.name} · S%02dE%02d".format(ep.seasonNumber, ep.episodeNumber)
@@ -2353,6 +2359,56 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
             } catch (_: Throwable) {
+            }
+        }
+        return true
+    }
+
+
+    private fun handleVodHttpErrorFallback(httpCode: Int?): Boolean {
+        val st = _ui.value
+        val mediaKey = when (st.playingMediaKind) {
+            "vod" -> st.playingVod?.uniqueKey
+            "series" -> st.playingEpisode?.let { "${it.serverId}|ep|${it.seriesId}|${it.id}" }
+            else -> null
+        } ?: return false
+        if (vod403RetriedKey == mediaKey) return false
+        vod403RetriedKey = mediaKey
+
+        val serverId = st.playingVod?.serverId ?: st.playingEpisode?.serverId ?: return false
+        val prov = providers[serverId] ?: return false
+        val srv = st.servers.firstOrNull { it.profile.id == serverId }
+        val title = player.state.value.title
+        val subtitle = player.state.value.subtitle
+
+        viewModelScope.launch {
+            try {
+                _ui.value = _ui.value.copy(statusBanner = "$title: HTTP $httpCode — refreshing token...")
+                val resolved: Pair<String, Map<String, String>> = when (st.playingMediaKind) {
+                    "vod" -> {
+                        val v = st.playingVod ?: return@launch
+                        if (prov is StalkerProvider) prov.resolveVodForceFresh(v) else prov.resolveVodUrl(v)
+                    }
+                    "series" -> {
+                        val ep = st.playingEpisode ?: return@launch
+                        if (prov is StalkerProvider) prov.resolveEpisodeForceFresh(ep) else prov.resolveEpisodeUrl(ep)
+                    }
+                    else -> return@launch
+                }
+                if (resolved.first.isNotBlank()) {
+                    player.playStream(
+                        url = resolved.first,
+                        headers = resolved.second,
+                        title = title,
+                        subtitle = subtitle,
+                        isLive = false,
+                        customUserAgent = srv?.profile?.customUserAgent ?: ""
+                    )
+                } else {
+                    player.showError("HTTP $httpCode: fresh stream link unavailable")
+                }
+            } catch (t: Throwable) {
+                player.showError("HTTP $httpCode fallback failed: ${t.message ?: "Error"}")
             }
         }
         return true

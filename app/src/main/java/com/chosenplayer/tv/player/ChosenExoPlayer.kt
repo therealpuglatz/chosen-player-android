@@ -128,11 +128,27 @@ class ChosenExoPlayer(private val context: Context) {
     private val streamHttpClient: OkHttpClient = OkHttpClient.Builder()
         .protocols(listOf(Protocol.HTTP_1_1))
         .connectionPool(ConnectionPool(4, 2, TimeUnit.MINUTES))
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(18, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .retryOnConnectionFailure(true)
+        .addInterceptor { chain ->
+            var req = chain.request()
+            // Propagate ?token=... from parent HLS playlist URL to child segments/playlists on same host that omit query params
+            val parent = currentUrl
+            if (req.url.query == null && parent.contains("token=", ignoreCase = true)) {
+                val pUri = runCatching { Uri.parse(parent) }.getOrNull()
+                if (pUri != null && pUri.host.equals(req.url.host, ignoreCase = true)) {
+                    val tok = pUri.getQueryParameter("token")
+                    if (!tok.isNullOrBlank()) {
+                        val patchedUrl = req.url.newBuilder().addQueryParameter("token", tok).build()
+                        req = req.newBuilder().url(patchedUrl).build()
+                    }
+                }
+            }
+            chain.proceed(req)
+        }
         .build()
 
     private val okHttpFactory = OkHttpDataSource.Factory(streamHttpClient)
@@ -198,6 +214,7 @@ class ChosenExoPlayer(private val context: Context) {
     var currentUrl: String = ""
         private set
     var onLiveHttpErrorFallback: ((Int?) -> Boolean)? = null
+    var onVodHttpErrorFallback: ((Int?) -> Boolean)? = null
     private var currentHeaders: Map<String, String> = emptyMap()
     private var currentSubtitleFile: File? = null
     private var currentSubtitleLang: String = "he"
@@ -208,14 +225,18 @@ class ChosenExoPlayer(private val context: Context) {
     private val stallWatchdog = Runnable {
         if (currentUrl.startsWith("http", ignoreCase = true) && !hasRenderedReadyForCurrent && _state.value.isBuffering) {
             if (!tryNextFallbackProfile(408)) {
-                showError("Stream timed out — server did not send video data")
+                val handled = if (_state.value.isLive) onLiveHttpErrorFallback?.invoke(408) == true
+                else onVodHttpErrorFallback?.invoke(408) == true
+                if (!handled) {
+                    showError("Stream timed out — server did not send video data")
+                }
             }
         }
     }
 
     private fun armStallWatchdog() {
         mainHandler.removeCallbacks(stallWatchdog)
-        mainHandler.postDelayed(stallWatchdog, 11_000L)
+        mainHandler.postDelayed(stallWatchdog, 8_000L)
     }
 
     private fun cancelStallWatchdog() {
@@ -271,11 +292,22 @@ class ChosenExoPlayer(private val context: Context) {
             override fun onPlayerError(error: PlaybackException) {
                 cancelStallWatchdog()
                 val httpCode = extractHttpResponseCode(error)
+                // For VOD/Episode HTTP 401/403 (expired or rejected token), don't waste 4 retries on the same dead URL — refresh token after 1 UA retry!
+                if (!_state.value.isLive && httpCode in listOf(401, 403) && retryStage >= 1) {
+                    if (onVodHttpErrorFallback?.invoke(httpCode) == true) {
+                        return
+                    }
+                }
                 if (currentUrl.startsWith("http", ignoreCase = true) && tryNextFallbackProfile(httpCode)) {
                     return
                 }
                 if (_state.value.isLive && httpCode in listOf(401, 403, 405, 404)) {
                     if (onLiveHttpErrorFallback?.invoke(httpCode) == true) {
+                        return
+                    }
+                }
+                if (!_state.value.isLive && httpCode in listOf(401, 403, 405, 404, 408)) {
+                    if (onVodHttpErrorFallback?.invoke(httpCode) == true) {
                         return
                     }
                 }
@@ -476,9 +508,11 @@ class ChosenExoPlayer(private val context: Context) {
         val initialHeaders = HashMap<String, String>()
         val ua = customUserAgent.trim()
             .ifBlank { configuredGlobalUa }
-            .ifBlank { headers["User-Agent"]?.takeIf { it.isNotBlank() } ?: UA_VLC }
+            .ifBlank { if (!isLive) UA_VLC else (headers["User-Agent"]?.takeIf { it.isNotBlank() } ?: UA_VLC) }
         initialHeaders["User-Agent"] = ua
-        headers["Referer"]?.takeIf { it.isNotBlank() }?.let { initialHeaders["Referer"] = it }
+        if (isLive) {
+            headers["Referer"]?.takeIf { it.isNotBlank() }?.let { initialHeaders["Referer"] = it }
+        }
 
         launchInternal(
             url = cleanUrl,
