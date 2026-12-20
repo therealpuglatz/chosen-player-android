@@ -292,8 +292,8 @@ class ChosenExoPlayer(private val context: Context) {
             override fun onPlayerError(error: PlaybackException) {
                 cancelStallWatchdog()
                 val httpCode = extractHttpResponseCode(error)
-                // For VOD/Episode HTTP 401/403 (expired or rejected token), don't waste 4 retries on the same dead URL — refresh token after 1 UA retry!
-                if (!_state.value.isLive && httpCode in listOf(401, 403) && retryStage >= 1) {
+                // For VOD/Episode HTTP 401/403: stage 0 tried clean VLC, stage 1 tries MAG250 full portal headers -> if both 403, refresh token & flip strategy!
+                if (!_state.value.isLive && httpCode in listOf(401, 403) && retryStage >= 2) {
                     if (onVodHttpErrorFallback?.invoke(httpCode) == true) {
                         return
                     }
@@ -372,9 +372,16 @@ class ChosenExoPlayer(private val context: Context) {
 
         when (retryStage) {
             1 -> {
-                nextNative = true
-                nextUrl = currentUrl
-                nextHeaders = mapOf("User-Agent" to (configuredGlobalUa.ifBlank { UA_VLC }))
+                // For VOD/Series on Stalker CDNs (e.g. zen4k/vtcdn), try full MAG250 portal headers (UA + Cookie + Referer) right after clean VLC!
+                if (!st.isLive && currentHeaders.isNotEmpty()) {
+                    nextNative = true
+                    nextUrl = currentUrl
+                    nextHeaders = currentHeaders
+                } else {
+                    nextNative = true
+                    nextUrl = currentUrl
+                    nextHeaders = mapOf("User-Agent" to (configuredGlobalUa.ifBlank { UA_VLC }))
+                }
             }
             2 -> {
                 nextNative = true
@@ -383,7 +390,7 @@ class ChosenExoPlayer(private val context: Context) {
             }
             3 -> {
                 if (currentHeaders.isEmpty()) return tryNextFallbackProfile(httpCode)
-                nextNative = true
+                nextNative = false
                 nextUrl = currentUrl
                 nextHeaders = currentHeaders
             }

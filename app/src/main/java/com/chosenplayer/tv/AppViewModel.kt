@@ -32,6 +32,7 @@ enum class MainSection {
     LIVE_TV,
     EPG_GRID,
     LIVE_SPORTS,
+    ARCHIVE,
     VOD,
     SERIES,
     RADIO,
@@ -125,6 +126,9 @@ data class AppUiState(
     val sportsLoading: Boolean = false,
     val sportsOnlyWithEpg: Boolean = true,
     val sportsQuery: String = "",
+    // Archive (Catchup-enabled channels)
+    val archiveCategoryId: String = "*",
+    val archiveSearchQuery: String = "",
     // Currently playing VOD / Series Episode tracking (for exact subtitle season/episode lookup!)
     val playingMediaKind: String = "",
     val playingVod: VodItem? = null,
@@ -692,6 +696,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             activeServerId = serverId,
             selectedCategoryId = savedCat,
             selectedRadioCategoryId = "*",
+            archiveCategoryId = "*",
+            archiveSearchQuery = "",
             liveSearchQuery = "",
             liveSearchEpgHits = emptyMap(),
             liveSearchingEpg = false,
@@ -1220,6 +1226,39 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun deleteRecording(item: RecordingFileItem) {
         recorder.deleteRecording(item.filePath)
+    }
+
+    // ==================== ARCHIVE (CATCHUP-ENABLED CHANNELS) ====================
+
+    fun selectArchiveCategory(catId: String) {
+        if (_ui.value.archiveCategoryId == catId) return
+        _ui.value = _ui.value.copy(archiveCategoryId = catId)
+    }
+
+    fun setArchiveSearch(q: String) {
+        _ui.value = _ui.value.copy(archiveSearchQuery = q)
+    }
+
+    fun getArchiveChannels(): List<ChannelItem> {
+        val state = _ui.value
+        val activeSrv = state.servers.firstOrNull { it.profile.id == state.activeServerId && it.connected }
+            ?: state.servers.firstOrNull { it.connected }
+            ?: return emptyList()
+        val hiddenChs = state.hiddenChannels
+        val q = state.archiveSearchQuery.trim()
+        val tokens = if (q.isNotEmpty()) q.lowercase(Locale.ROOT).split(Regex("\\s+")).filter { it.isNotEmpty() } else emptyList()
+
+        return activeSrv.liveChannels.filter { ch ->
+            if (!ch.hasArchive || ch.uniqueKey in hiddenChs) return@filter false
+            if (tokens.isEmpty() && state.archiveCategoryId != "*") {
+                if (ch.categoryId != state.archiveCategoryId && state.archiveCategoryId !in ch.categoryIds) return@filter false
+            }
+            if (tokens.isNotEmpty()) {
+                val hay = "${ch.name} ${ch.categoryName}".lowercase(Locale.ROOT)
+                if (!tokens.all { hay.contains(it) }) return@filter false
+            }
+            true
+        }
     }
 
     // ==================== LIVE SPORTS GUIDE ====================
@@ -2378,6 +2417,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val serverId = st.playingVod?.serverId ?: st.playingEpisode?.serverId ?: return false
         val prov = providers[serverId] ?: return false
         val srv = st.servers.firstOrNull { it.profile.id == serverId }
+        val failedUrl = player.currentUrl
         val title = player.state.value.title
         val subtitle = player.state.value.subtitle
 
@@ -2387,11 +2427,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val resolved: Pair<String, Map<String, String>> = when (st.playingMediaKind) {
                     "vod" -> {
                         val v = st.playingVod ?: return@launch
-                        if (prov is StalkerProvider) prov.resolveVodForceFresh(v) else prov.resolveVodUrl(v)
+                        if (prov is StalkerProvider) prov.resolveVodForceFresh(v, failedUrl) else prov.resolveVodUrl(v)
                     }
                     "series" -> {
                         val ep = st.playingEpisode ?: return@launch
-                        if (prov is StalkerProvider) prov.resolveEpisodeForceFresh(ep) else prov.resolveEpisodeUrl(ep)
+                        if (prov is StalkerProvider) prov.resolveEpisodeForceFresh(ep, failedUrl) else prov.resolveEpisodeUrl(ep)
                     }
                     else -> return@launch
                 }

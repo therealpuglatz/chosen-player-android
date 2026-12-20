@@ -146,6 +146,7 @@ fun ChosenPlayerAppRoot(
                             )
                             MainSection.EPG_GRID -> EpgGridWorkspace(vm = vm, state = state)
                             MainSection.LIVE_SPORTS -> LiveSportsWorkspace(vm = vm, state = state)
+                            MainSection.ARCHIVE -> ArchiveWorkspace(vm = vm, state = state, recState = recState)
                             MainSection.VOD -> VodWorkspace(vm = vm, state = state)
                             MainSection.SERIES -> SeriesWorkspace(vm = vm, state = state)
                             MainSection.RADIO -> RadioWorkspace(vm = vm, state = state)
@@ -554,6 +555,15 @@ private fun NavigationSidebar(
             selected = state.section == MainSection.LIVE_SPORTS,
             collapsed = isCollapsed,
             onClick = { onSelectSection(MainSection.LIVE_SPORTS) }
+        )
+        val archiveCount = activeSrv?.liveChannels?.count { it.hasArchive && it.uniqueKey !in state.hiddenChannels } ?: 0
+        TvNavRailButton(
+            label = Loc.t("Archive", lang),
+            icon = Icons.Default.Replay,
+            selected = state.section == MainSection.ARCHIVE,
+            badge = if (archiveCount > 0) archiveCount.toString() else null,
+            collapsed = isCollapsed,
+            onClick = { onSelectSection(MainSection.ARCHIVE) }
         )
         TvNavRailButton(
             label = Loc.t("VOD", lang),
@@ -1431,8 +1441,49 @@ private fun LiveTvWorkspace(
             modifier = Modifier.weight(1f).fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Left Categories Column — Fix #2: Instant preview on focus without pressing OK!
+            // Left Categories Column — Instant preview on focus + Wrap-Around D-Pad scrolling (top <-> bottom)
             if (!isCompact) {
+                val visibleLiveCats = activeServer.liveCategories.filter { "${activeServer.profile.id}|${it.id}" !in state.hiddenCategories }
+                val totalCatRows = 2 + state.customGroups.size + visibleLiveCats.size
+                val lastCatLazyIdx = (totalCatRows - 1).coerceAtLeast(0)
+                val catScope = rememberCoroutineScope()
+                val firstCatFocus = remember { FocusRequester() }
+                val lastCatFocus = remember { FocusRequester() }
+                var catWrapTarget by remember { mutableStateOf<String?>(null) }
+
+                LaunchedEffect(catWrapTarget, totalCatRows) {
+                    val target = catWrapTarget ?: return@LaunchedEffect
+                    val req = if (target == "first") firstCatFocus else lastCatFocus
+                    repeat(6) {
+                        delay(35)
+                        if (runCatching { req.requestFocus(); true }.getOrDefault(false)) {
+                            catWrapTarget = null
+                            return@LaunchedEffect
+                        }
+                    }
+                    catWrapTarget = null
+                }
+
+                fun wrapCatUpMod(): Modifier = Modifier
+                    .focusRequester(firstCatFocus)
+                    .onPreviewKeyEvent { ev ->
+                        if (ev.type == KeyEventType.KeyDown && ev.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_DPAD_UP && totalCatRows > 1) {
+                            catWrapTarget = "last"
+                            catScope.launch { catListState.scrollToItem(lastCatLazyIdx) }
+                            true
+                        } else false
+                    }
+
+                fun wrapCatDownMod(): Modifier = Modifier
+                    .focusRequester(lastCatFocus)
+                    .onPreviewKeyEvent { ev ->
+                        if (ev.type == KeyEventType.KeyDown && ev.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_DPAD_DOWN && totalCatRows > 1) {
+                            catWrapTarget = "first"
+                            catScope.launch { catListState.scrollToItem(0) }
+                            true
+                        } else false
+                    }
+
                 LazyColumn(
                     state = catListState,
                     modifier = Modifier
@@ -1448,16 +1499,17 @@ private fun LiveTvWorkspace(
                             text = Loc.t("Manage Groups", lang),
                             icon = Icons.Default.Tune,
                             accentColor = NavySurface,
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().then(wrapCatUpMod()),
                             onClick = { vm.openManageGroupsDialog() }
                         )
                     }
                     item(key = "cat_all") {
+                        val isLastCat = state.customGroups.isEmpty() && visibleLiveCats.isEmpty()
                         TvFocusCardStateful(
                             onClick = { vm.selectCategory("*") },
                             onFocused = { vm.onCategoryFocused("*") },
                             selected = state.selectedCategoryId == "*" && state.liveSearchQuery.isBlank(),
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier.fillMaxWidth().then(if (isLastCat) wrapCatDownMod() else Modifier)
                         ) { focused ->
                             TvMarqueeText(
                                 text = "${Loc.t("All Categories", lang)} (${activeServer.liveChannels.size})",
@@ -1468,13 +1520,14 @@ private fun LiveTvWorkspace(
                             )
                         }
                     }
-                    itemsIndexed(state.customGroups, key = { idx, g -> "cg_${idx}_${g.id}" }) { _, grp ->
+                    itemsIndexed(state.customGroups, key = { idx, g -> "cg_${idx}_${g.id}" }) { idx, grp ->
                         val cid = "custom:${grp.id}"
+                        val isLastCat = visibleLiveCats.isEmpty() && idx == state.customGroups.lastIndex
                         TvFocusCardStateful(
                             onClick = { vm.selectCategory(cid) },
                             onFocused = { vm.onCategoryFocused(cid) },
                             selected = state.selectedCategoryId == cid && state.liveSearchQuery.isBlank(),
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier.fillMaxWidth().then(if (isLastCat) wrapCatDownMod() else Modifier)
                         ) { focused ->
                             TvMarqueeText(
                                 text = "★ ${grp.name} (${grp.channelKeys.size})",
@@ -1486,13 +1539,13 @@ private fun LiveTvWorkspace(
                             )
                         }
                     }
-                    val visibleLiveCats = activeServer.liveCategories.filter { "${activeServer.profile.id}|${it.id}" !in state.hiddenCategories }
-                    itemsIndexed(visibleLiveCats, key = { idx, c -> "${idx}_${c.id}" }) { _, cat ->
+                    itemsIndexed(visibleLiveCats, key = { idx, c -> "${idx}_${c.id}" }) { idx, cat ->
+                        val isLastCat = idx == visibleLiveCats.lastIndex
                         TvFocusCardStateful(
                             onClick = { vm.selectCategory(cat.id) },
                             onFocused = { vm.onCategoryFocused(cat.id) },
                             selected = state.selectedCategoryId == cat.id && state.liveSearchQuery.isBlank(),
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier.fillMaxWidth().then(if (isLastCat) wrapCatDownMod() else Modifier)
                         ) { focused ->
                             TvMarqueeText(
                                 text = cat.name,
@@ -1554,12 +1607,30 @@ private fun LiveTvWorkspace(
                     }
                 } else {
                     val targetFocusKey = state.selectedChannel?.uniqueKey ?: channels.first().uniqueKey
+                    val chScope = rememberCoroutineScope()
+                    val firstChFocus = remember { FocusRequester() }
+                    val lastChFocus = remember { FocusRequester() }
+                    var chWrapTarget by remember { mutableStateOf<String?>(null) }
+
+                    LaunchedEffect(chWrapTarget, channels.size) {
+                        val target = chWrapTarget ?: return@LaunchedEffect
+                        val req = if (target == "first") firstChFocus else lastChFocus
+                        repeat(6) {
+                            delay(35)
+                            if (runCatching { req.requestFocus(); true }.getOrDefault(false)) {
+                                chWrapTarget = null
+                                return@LaunchedEffect
+                            }
+                        }
+                        chWrapTarget = null
+                    }
+
                     LazyColumn(
                         state = channelListState,
                         modifier = Modifier.weight(1f),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        itemsIndexed(channels, key = { idx, ch -> "${idx}_${ch.uniqueKey}" }) { _, ch ->
+                        itemsIndexed(channels, key = { idx, ch -> "${idx}_${ch.uniqueKey}" }) { idx, ch ->
                             val isSelected = state.selectedChannel?.uniqueKey == ch.uniqueKey
                             val isPreviewing = state.previewingChannelKey == ch.uniqueKey
                             val isFav = ch.uniqueKey in state.favorites
@@ -1570,10 +1641,33 @@ private fun LiveTvWorkspace(
                             val nowCheck = System.currentTimeMillis() - epg.effectiveOffset(activeServer.profile.epgOffsetMinutes) * 60_000L
                             val nowProg = epg.programs.firstOrNull { it.isLiveAt(nowCheck) }
 
-                            val cardModifier = if (ch.uniqueKey == targetFocusKey) {
-                                Modifier.fillMaxWidth().focusRequester(selectedChannelFocus)
-                            } else {
-                                Modifier.fillMaxWidth()
+                            var cardModifier: Modifier = Modifier.fillMaxWidth()
+                            if (ch.uniqueKey == targetFocusKey) {
+                                cardModifier = cardModifier.focusRequester(selectedChannelFocus)
+                            }
+                            if (idx == 0) {
+                                cardModifier = cardModifier
+                                    .focusRequester(firstChFocus)
+                                    .onPreviewKeyEvent { ev ->
+                                        if (ev.type == KeyEventType.KeyDown && ev.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_DPAD_UP && channels.size > 1) {
+                                            vm.onChannelFocused(channels.last())
+                                            chWrapTarget = "last"
+                                            chScope.launch { channelListState.scrollToItem(channels.lastIndex) }
+                                            true
+                                        } else false
+                                    }
+                            }
+                            if (idx == channels.lastIndex) {
+                                cardModifier = cardModifier
+                                    .focusRequester(lastChFocus)
+                                    .onPreviewKeyEvent { ev ->
+                                        if (ev.type == KeyEventType.KeyDown && ev.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_DPAD_DOWN && channels.size > 1) {
+                                            vm.onChannelFocused(channels.first())
+                                            chWrapTarget = "first"
+                                            chScope.launch { channelListState.scrollToItem(0) }
+                                            true
+                                        } else false
+                                    }
                             }
 
                             TvFocusCardStateful(
@@ -2052,6 +2146,52 @@ private fun ColumnScope.VesperLiveTvWideWorkspace(
             .fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
+        val visibleLiveCats = activeServer.liveCategories.filter { "${activeServer.profile.id}|${it.id}" !in state.hiddenCategories }
+        val totalWideCatRows = 1 + state.customGroups.size + visibleLiveCats.size
+        val lastWideCatLazyIdx = (totalWideCatRows - 1).coerceAtLeast(0)
+        val wCatScope = rememberCoroutineScope()
+        val firstWCatFocus = remember { FocusRequester() }
+        val lastWCatFocus = remember { FocusRequester() }
+        var wCatWrapTarget by remember { mutableStateOf<String?>(null) }
+
+        LaunchedEffect(wCatWrapTarget, totalWideCatRows) {
+            val target = wCatWrapTarget ?: return@LaunchedEffect
+            val req = if (target == "first") firstWCatFocus else lastWCatFocus
+            repeat(6) {
+                delay(35)
+                if (runCatching { req.requestFocus(); true }.getOrDefault(false)) {
+                    wCatWrapTarget = null
+                    return@LaunchedEffect
+                }
+            }
+            wCatWrapTarget = null
+        }
+
+        fun wrapWCatUpMod(): Modifier = Modifier
+            .focusRequester(firstWCatFocus)
+            .onPreviewKeyEvent { ev ->
+                if (ev.type == KeyEventType.KeyDown && ev.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_DPAD_UP && totalWideCatRows > 1) {
+                    val lastCatId = visibleLiveCats.lastOrNull()?.id
+                        ?: state.customGroups.lastOrNull()?.let { "custom:${it.id}" }
+                        ?: "*"
+                    vm.onCategoryFocused(lastCatId)
+                    wCatWrapTarget = "last"
+                    wCatScope.launch { catListState.scrollToItem(lastWideCatLazyIdx) }
+                    true
+                } else false
+            }
+
+        fun wrapWCatDownMod(): Modifier = Modifier
+            .focusRequester(lastWCatFocus)
+            .onPreviewKeyEvent { ev ->
+                if (ev.type == KeyEventType.KeyDown && ev.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_DPAD_DOWN && totalWideCatRows > 1) {
+                    vm.onCategoryFocused("*")
+                    wCatWrapTarget = "first"
+                    wCatScope.launch { catListState.scrollToItem(0) }
+                    true
+                } else false
+            }
+
         LazyColumn(
             state = catListState,
             modifier = Modifier
@@ -2064,11 +2204,12 @@ private fun ColumnScope.VesperLiveTvWideWorkspace(
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             item(key = "wcat_all") {
+                val isOnly = state.customGroups.isEmpty() && visibleLiveCats.isEmpty()
                 TvFocusCardStateful(
                     onClick = { vm.selectCategory("*") },
                     onFocused = { vm.onCategoryFocused("*") },
                     selected = state.selectedCategoryId == "*" && state.liveSearchQuery.isBlank(),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth().then(wrapWCatUpMod()).then(if (isOnly) wrapWCatDownMod() else Modifier)
                 ) { focused ->
                     if (!catColumnFocused) {
                         Box(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
@@ -2085,13 +2226,14 @@ private fun ColumnScope.VesperLiveTvWideWorkspace(
                     }
                 }
             }
-            itemsIndexed(state.customGroups, key = { idx, g -> "wcg_${idx}_${g.id}" }) { _, grp ->
+            itemsIndexed(state.customGroups, key = { idx, g -> "wcg_${idx}_${g.id}" }) { idx, grp ->
                 val cid = "custom:${grp.id}"
+                val isLast = visibleLiveCats.isEmpty() && idx == state.customGroups.lastIndex
                 TvFocusCardStateful(
                     onClick = { vm.selectCategory(cid) },
                     onFocused = { vm.onCategoryFocused(cid) },
                     selected = state.selectedCategoryId == cid && state.liveSearchQuery.isBlank(),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth().then(if (isLast) wrapWCatDownMod() else Modifier)
                 ) { focused ->
                     if (!catColumnFocused) {
                         Box(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
@@ -2109,13 +2251,13 @@ private fun ColumnScope.VesperLiveTvWideWorkspace(
                     }
                 }
             }
-            val visibleLiveCats = activeServer.liveCategories.filter { "${activeServer.profile.id}|${it.id}" !in state.hiddenCategories }
-            itemsIndexed(visibleLiveCats, key = { idx, c -> "wcat_${idx}_${c.id}" }) { _, cat ->
+            itemsIndexed(visibleLiveCats, key = { idx, c -> "wcat_${idx}_${c.id}" }) { idx, cat ->
+                val isLast = idx == visibleLiveCats.lastIndex
                 TvFocusCardStateful(
                     onClick = { vm.selectCategory(cat.id) },
                     onFocused = { vm.onCategoryFocused(cat.id) },
                     selected = state.selectedCategoryId == cat.id && state.liveSearchQuery.isBlank(),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth().then(if (isLast) wrapWCatDownMod() else Modifier)
                 ) { focused ->
                     if (!catColumnFocused) {
                         Box(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
@@ -2181,6 +2323,24 @@ private fun ColumnScope.VesperLiveTvWideWorkspace(
                 }
             } else {
                 val targetFocusKey = state.selectedChannel?.uniqueKey ?: channels.first().uniqueKey
+                val wChScope = rememberCoroutineScope()
+                val firstWChFocus = remember { FocusRequester() }
+                val lastWChFocus = remember { FocusRequester() }
+                var wChWrapTarget by remember { mutableStateOf<String?>(null) }
+
+                LaunchedEffect(wChWrapTarget, channels.size) {
+                    val target = wChWrapTarget ?: return@LaunchedEffect
+                    val req = if (target == "first") firstWChFocus else lastWChFocus
+                    repeat(6) {
+                        delay(35)
+                        if (runCatching { req.requestFocus(); true }.getOrDefault(false)) {
+                            wChWrapTarget = null
+                            return@LaunchedEffect
+                        }
+                    }
+                    wChWrapTarget = null
+                }
+
                 LazyColumn(
                     state = channelListState,
                     modifier = Modifier.weight(1f),
@@ -2199,10 +2359,33 @@ private fun ColumnScope.VesperLiveTvWideWorkspace(
                             }.take(8)
                         }
 
-                        val cardMod = if (ch.uniqueKey == targetFocusKey) {
-                            Modifier.fillMaxWidth().focusRequester(selectedChannelFocus)
-                        } else {
-                            Modifier.fillMaxWidth()
+                        var cardMod: Modifier = Modifier.fillMaxWidth()
+                        if (ch.uniqueKey == targetFocusKey) {
+                            cardMod = cardMod.focusRequester(selectedChannelFocus)
+                        }
+                        if (idx == 0) {
+                            cardMod = cardMod
+                                .focusRequester(firstWChFocus)
+                                .onPreviewKeyEvent { ev ->
+                                    if (ev.type == KeyEventType.KeyDown && ev.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_DPAD_UP && channels.size > 1) {
+                                        vm.onChannelFocused(channels.last())
+                                        wChWrapTarget = "last"
+                                        wChScope.launch { channelListState.scrollToItem(channels.lastIndex) }
+                                        true
+                                    } else false
+                                }
+                        }
+                        if (idx == channels.lastIndex) {
+                            cardMod = cardMod
+                                .focusRequester(lastWChFocus)
+                                .onPreviewKeyEvent { ev ->
+                                    if (ev.type == KeyEventType.KeyDown && ev.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_DPAD_DOWN && channels.size > 1) {
+                                        vm.onChannelFocused(channels.first())
+                                        wChWrapTarget = "first"
+                                        wChScope.launch { channelListState.scrollToItem(0) }
+                                        true
+                                    } else false
+                                }
                         }
 
                         TvFocusCardStateful(
@@ -2571,6 +2754,272 @@ private fun LiveSportsWorkspace(vm: AppViewModel, state: AppUiState) {
                             }
                             Icon(Icons.Default.PlayArrow, contentDescription = null, tint = RoyalGold)
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ==================== 2B. ARCHIVE (CATCHUP-ENABLED CHANNELS) WORKSPACE (v2.6) ====================
+
+@Composable
+private fun ArchiveWorkspace(vm: AppViewModel, state: AppUiState, recState: ActiveRecordingState) {
+    val lang = state.language
+    val connectedServers = state.servers.filter { it.connected }
+    val activeServer = connectedServers.firstOrNull { it.profile.id == state.activeServerId }
+        ?: connectedServers.firstOrNull()
+    if (activeServer == null) {
+        EmptyStatePrompt(Loc.t("Connect a server first", lang), Loc.t("Servers", lang)) { vm.setSection(MainSection.SERVERS) }
+        return
+    }
+
+    val allArchiveForServer = remember(activeServer.profile.id, activeServer.liveChannels, state.hiddenChannels) {
+        activeServer.liveChannels.filter { it.hasArchive && it.uniqueKey !in state.hiddenChannels }
+    }
+    val archiveCategoryIds = remember(allArchiveForServer) {
+        allArchiveForServer.flatMap { ch ->
+            if (ch.categoryIds.isNotEmpty()) ch.categoryIds else listOf(ch.categoryId)
+        }.filter { it.isNotBlank() }.toSet()
+    }
+    val archiveCategories = remember(activeServer.liveCategories, archiveCategoryIds) {
+        activeServer.liveCategories.filter { it.id in archiveCategoryIds }
+    }
+    val channels = remember(
+        state.activeServerId,
+        state.archiveCategoryId,
+        state.archiveSearchQuery,
+        activeServer.liveChannels,
+        state.hiddenChannels
+    ) {
+        vm.getArchiveChannels()
+    }
+    val timeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
+
+    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (connectedServers.size > 1) {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    itemsIndexed(connectedServers, key = { idx, s -> "arcsrv_${idx}_${s.profile.id}" }) { _, srv ->
+                        TvActionButton(
+                            text = srv.profile.name,
+                            accentColor = if (srv.profile.id == activeServer.profile.id) TurqAccent else NavySurface,
+                            onClick = { vm.selectActiveServer(srv.profile.id) }
+                        )
+                    }
+                }
+            }
+            OutlinedTextField(
+                value = state.archiveSearchQuery,
+                onValueChange = { vm.setArchiveSearch(it) },
+                placeholder = { Text(Loc.t("Search archive channels...", lang), color = TextMuted, fontSize = 13.sp) },
+                leadingIcon = { Icon(Icons.Default.Replay, contentDescription = null, tint = TurqBright) },
+                singleLine = true,
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = RoyalGold,
+                    unfocusedBorderColor = NavyBorder,
+                    focusedTextColor = Color.White,
+                    unfocusedTextColor = TextPrimary
+                ),
+                modifier = Modifier.weight(1f).height(50.dp)
+            )
+            if (state.archiveSearchQuery.isNotEmpty()) {
+                TvActionButton(
+                    text = Loc.t("Clear", lang),
+                    icon = Icons.Default.Close,
+                    accentColor = NavySurface,
+                    onClick = { vm.setArchiveSearch("") }
+                )
+            }
+        }
+
+        if (archiveCategories.isNotEmpty()) {
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                item(key = "arc_cat_all") {
+                    TvActionButton(
+                        text = "${Loc.t("All Categories", lang)} (${allArchiveForServer.size})",
+                        accentColor = if (state.archiveCategoryId == "*") TurqAccent else NavySurface,
+                        onClick = { vm.selectArchiveCategory("*") }
+                    )
+                }
+                itemsIndexed(archiveCategories, key = { idx, c -> "arc_cat_${idx}_${c.id}" }) { _, cat ->
+                    TvActionButton(
+                        text = cat.name,
+                        accentColor = if (state.archiveCategoryId == cat.id) TurqAccent else NavySurface,
+                        onClick = { vm.selectArchiveCategory(cat.id) }
+                    )
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "↺ ${channels.size} ${Loc.t("Archive Channels", lang)}",
+                color = TurqBright,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.ExtraBold
+            )
+            Text(
+                text = Loc.t("Click OK to browse past programs · Long-press for options", lang),
+                color = TextMuted,
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        if (channels.isEmpty()) {
+            Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Text(Loc.t("No archive channels on this server", lang), color = TextMuted, fontSize = 15.sp)
+            }
+        } else {
+            val arcListState = rememberLazyListState()
+            val arcScope = rememberCoroutineScope()
+            val firstArcFocus = remember { FocusRequester() }
+            val lastArcFocus = remember { FocusRequester() }
+            var arcWrapTarget by remember { mutableStateOf<String?>(null) }
+
+            LaunchedEffect(arcWrapTarget, channels.size) {
+                val target = arcWrapTarget ?: return@LaunchedEffect
+                val req = if (target == "first") firstArcFocus else lastArcFocus
+                repeat(6) {
+                    delay(35)
+                    if (runCatching { req.requestFocus(); true }.getOrDefault(false)) {
+                        arcWrapTarget = null
+                        return@LaunchedEffect
+                    }
+                }
+                arcWrapTarget = null
+            }
+
+            LazyColumn(
+                state = arcListState,
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(7.dp)
+            ) {
+                itemsIndexed(channels, key = { idx, ch -> "arc_${idx}_${ch.uniqueKey}" }) { idx, ch ->
+                    val isFav = ch.uniqueKey in state.favorites
+                    val isRec = recState.isRecording && recState.channelKey == ch.uniqueKey
+                    val epg = remember(ch.uniqueKey, state.epgRevision) {
+                        vm.epgEngine.resolve(activeServer.profile.epgOffsetMinutes, ch)
+                    }
+                    val nowCheck = System.currentTimeMillis() - epg.effectiveOffset(activeServer.profile.epgOffsetMinutes) * 60_000L
+                    val nowProg = epg.programs.firstOrNull { it.isLiveAt(nowCheck) }
+                    val durBadge = if (ch.archiveHours >= 24) "${ch.archiveHours / 24}d" else "${ch.archiveHours}h"
+
+                    var rowMod: Modifier = Modifier.weight(1f)
+                    if (idx == 0) {
+                        rowMod = rowMod
+                            .focusRequester(firstArcFocus)
+                            .onPreviewKeyEvent { ev ->
+                                if (ev.type == KeyEventType.KeyDown && ev.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_DPAD_UP && channels.size > 1) {
+                                    arcWrapTarget = "last"
+                                    arcScope.launch { arcListState.scrollToItem(channels.lastIndex) }
+                                    true
+                                } else false
+                            }
+                    }
+                    if (idx == channels.lastIndex) {
+                        rowMod = rowMod
+                            .focusRequester(lastArcFocus)
+                            .onPreviewKeyEvent { ev ->
+                                if (ev.type == KeyEventType.KeyDown && ev.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_DPAD_DOWN && channels.size > 1) {
+                                    arcWrapTarget = "first"
+                                    arcScope.launch { arcListState.scrollToItem(0) }
+                                    true
+                                } else false
+                            }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TvFocusCardStateful(
+                            onClick = { vm.openCatchupForChannel(ch) },
+                            onLongClick = { vm.openChannelContextMenu(ch) },
+                            modifier = rowMod
+                        ) { focused ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = "${idx + 1}",
+                                    color = TextMuted,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.width(28.dp)
+                                )
+                                if (ch.logoUrl.isNotBlank()) {
+                                    AsyncImage(
+                                        model = ch.logoUrl,
+                                        contentDescription = null,
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier.size(34.dp).clip(RoundedCornerShape(6.dp)).background(NavyDeep)
+                                    )
+                                }
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        TvMarqueeText(
+                                            text = ch.name,
+                                            isFocused = focused,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                        Text(
+                                            text = "↺ $durBadge",
+                                            color = NavyDeep,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Black,
+                                            modifier = Modifier
+                                                .background(TurqBright, RoundedCornerShape(5.dp))
+                                                .padding(horizontal = 6.dp, vertical = 1.dp)
+                                        )
+                                        if (isRec) Text("● REC", color = DangerRed, fontSize = 11.sp, fontWeight = FontWeight.Black)
+                                        if (isFav) Text("★", color = RoyalGold, fontSize = 13.sp)
+                                    }
+                                    if (nowProg != null) {
+                                        Text(
+                                            text = "${timeFmt.format(Date(nowProg.startUtcMs))} · ${nowProg.title}",
+                                            color = RoyalGoldLight,
+                                            fontSize = 12.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    } else if (ch.categoryName.isNotBlank()) {
+                                        Text(
+                                            text = ch.categoryName,
+                                            color = TextMuted,
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        TvActionButton(
+                            text = Loc.t("Watch Live", lang),
+                            icon = Icons.Default.PlayArrow,
+                            accentColor = NavySurface,
+                            onClick = { vm.playChannel(ch, goFullscreen = true) }
+                        )
                     }
                 }
             }
