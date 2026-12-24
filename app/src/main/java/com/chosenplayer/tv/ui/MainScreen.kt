@@ -409,13 +409,14 @@ fun ChosenPlayerAppRoot(
     }
 
     if (state.showCatchupDialog) {
+        val catchupCh = state.catchupChannel
         val prefill = if (state.section == MainSection.ARCHIVE &&
             state.archiveSearchQuery.isNotBlank() &&
-            state.catchupChannel != null &&
-            state.archiveSearchEpgHits.containsKey(state.catchupChannel.uniqueKey)
+            catchupCh != null &&
+            state.archiveSearchEpgHits.containsKey(catchupCh.uniqueKey)
         ) state.archiveSearchQuery.trim() else ""
         CatchupArchiveDialog(
-            channel = state.catchupChannel,
+            channel = catchupCh,
             loading = state.catchupLoading,
             programs = state.catchupPrograms,
             lang = lang,
