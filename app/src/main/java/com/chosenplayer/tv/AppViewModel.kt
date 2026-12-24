@@ -129,6 +129,8 @@ data class AppUiState(
     // Archive (Catchup-enabled channels)
     val archiveCategoryId: String = "*",
     val archiveSearchQuery: String = "",
+    val archiveSearchEpgHits: Map<String, EpgProgram> = emptyMap(),
+    val archiveSearchingEpg: Boolean = false,
     // Currently playing VOD / Series Episode tracking (for exact subtitle season/episode lookup!)
     val playingMediaKind: String = "",
     val playingVod: VodItem? = null,
@@ -140,6 +142,7 @@ data class AppUiState(
     val vodSearching: Boolean = false,
     val vodCategoryId: String = "*",
     val vodSearchQuery: String = "",
+    val vodWatchlistOnly: Boolean = false,
     val vodLoading: Boolean = false,
     val selectedVod: VodItem? = null,
     val vodDetailsItem: VodItem? = null,
@@ -148,6 +151,7 @@ data class AppUiState(
     val seriesSearching: Boolean = false,
     val seriesCategoryId: String = "*",
     val seriesSearchQuery: String = "",
+    val seriesWatchlistOnly: Boolean = false,
     val seriesLoading: Boolean = false,
     val selectedSeries: SeriesItem? = null,
     val seriesDetailsItem: SeriesItem? = null,
@@ -189,6 +193,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val recorder = StreamRecorder(app, viewModelScope)
 
     private val providers = HashMap<String, SourceProvider>()
+    private val serverRecipes = HashMap<String, ServerRecipe>()
+    private val recipeSaveLock = Any()
     private val _ui = MutableStateFlow(AppUiState())
     val ui: StateFlow<AppUiState> = _ui
 
@@ -209,6 +215,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val vodPageCache = LinkedHashMap<String, Triple<List<VodItem>, Boolean, Int>>()
     private val seriesPageCache = LinkedHashMap<String, Triple<List<SeriesItem>, Boolean, Int>>()
     private var liveEpgSearchJob: Job? = null
+    private var archiveEpgSearchJob: Job? = null
     private var liveCategoryLoadJob: Job? = null
     private var pendingStartupChannel: Pair<ChannelItem, Boolean>? = null
     private var activeLiveList: List<ChannelItem> = emptyList()
@@ -230,6 +237,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         recorder.customDirPath = settings.recordingFolderPath
         settings.customXmltvUrls.forEach { epgEngine.addCustomXmltvUrl(it) }
 
+        epgEngine.onEpgUpdated = { status ->
+            viewModelScope.launch {
+                _ui.value = _ui.value.copy(epgStatus = status, epgRevision = _ui.value.epgRevision + 1)
+            }
+        }
+        recorder.onStatusMessage = { msg ->
+            viewModelScope.launch {
+                _ui.value = _ui.value.copy(statusBanner = msg)
+            }
+        }
         player.onLiveHttpErrorFallback = { httpCode ->
             handleLiveHttpErrorFallback(httpCode)
         }
@@ -244,6 +261,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val loadedWatchlist = storage.loadWatchlist()
         val loadedSched = storage.loadScheduledRecordings()
         val loadedRem = storage.loadReminders()
+        synchronized(recipeSaveLock) {
+            serverRecipes.clear()
+            serverRecipes.putAll(storage.loadServerRecipes())
+        }
 
         _ui.value = _ui.value.copy(
             scheduledRecordings = loadedSched,
@@ -397,6 +418,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun setFullscreen(fs: Boolean) {
         val exiting = !fs && _ui.value.isFullscreen
         if (exiting) {
+            player.pollProgress(force = true)
             saveActiveVodProgressIfNeeded()
         }
         if (exiting && (_ui.value.section != MainSection.LIVE_TV || !player.state.value.isLive)) {
@@ -559,7 +581,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 val provider: SourceProvider = when (p.type) {
-                    SourceType.STALKER -> StalkerProvider(p.id, p.url, SecretStore.unprotect(p.protectedMac))
+                    SourceType.STALKER -> StalkerProvider(p.id, p.url, SecretStore.unprotect(p.protectedMac)).apply {
+                        val savedRec = synchronized(recipeSaveLock) { serverRecipes[p.id] }
+                        applySavedRecipe(savedRec)
+                        onRecipeChanged = { rec ->
+                            synchronized(recipeSaveLock) {
+                                serverRecipes[p.id] = rec
+                                storage.saveServerRecipes(serverRecipes.toMap())
+                            }
+                        }
+                    }
                     SourceType.XTREAM -> XtreamProvider(p.id, p.url, p.username, SecretStore.unprotect(p.protectedPassword))
                     SourceType.M3U -> M3uProvider(p.id, p.url)
                 }
@@ -692,12 +723,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun selectActiveServer(serverId: String) {
         val savedCat = storage.loadSettings().lastCategoryByServer[serverId] ?: "*"
         liveEpgSearchJob?.cancel()
+        archiveEpgSearchJob?.cancel()
         _ui.value = _ui.value.copy(
             activeServerId = serverId,
             selectedCategoryId = savedCat,
             selectedRadioCategoryId = "*",
             archiveCategoryId = "*",
             archiveSearchQuery = "",
+            archiveSearchEpgHits = emptyMap(),
+            archiveSearchingEpg = false,
             liveSearchQuery = "",
             liveSearchEpgHits = emptyMap(),
             liveSearchingEpg = false,
@@ -779,6 +813,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val q = _ui.value.liveSearchQuery.trim()
         if (q.length >= 2) {
             runLiveEpgSearch(q, immediate = true)
+        }
+        val aq = _ui.value.archiveSearchQuery.trim()
+        if (aq.length >= 2) {
+            runArchiveEpgSearch(aq, immediate = true)
         }
     }
 
@@ -1012,7 +1050,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
         val subtitleText = nowProg?.title ?: channel.categoryName
         playbackJob?.cancel()
-        player.prepareLoading(channel.name, subtitleText, isLive = true)
+        player.prepareLoading(channel.name, subtitleText, isLive = true, liveChannelKey = channel.uniqueKey)
         playbackJob = viewModelScope.launch {
             try {
                 val (url, headers) = prov.resolveLiveUrl(channel)
@@ -1022,7 +1060,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     title = channel.name,
                     subtitle = subtitleText,
                     isLive = true,
-                    customUserAgent = srv?.profile?.customUserAgent ?: ""
+                    customUserAgent = srv?.profile?.customUserAgent ?: "",
+                    liveChannelKey = channel.uniqueKey
                 )
             } catch (e: CancellationException) {
                 throw e
@@ -1119,12 +1158,47 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ==================== CATCHUP ARCHIVE ====================
 
+    private fun findBestOverlappingProviderSlot(provSlots: List<EpgProgram>, target: EpgProgram): EpgProgram? {
+        if (provSlots.isEmpty()) return null
+        val playable = provSlots.filter { it.providerProgramId.isNotBlank() || it.providerCmd.isNotBlank() }
+        if (playable.isEmpty()) return null
+        var best: EpgProgram? = null
+        var bestOverlap = -1L
+        for (slot in playable) {
+            val ovStart = maxOf(slot.startUtcMs, target.startUtcMs)
+            val ovEnd = minOf(slot.endUtcMs, target.endUtcMs)
+            val overlap = ovEnd - ovStart
+            if (overlap > bestOverlap) {
+                bestOverlap = overlap
+                best = slot
+            }
+        }
+        if (best != null && bestOverlap > 0L) return best
+        var minDist = 5_400_000L // 90 min
+        for (slot in playable) {
+            val d = kotlin.math.abs(slot.startUtcMs - target.startUtcMs)
+            if (d < minDist) {
+                minDist = d
+                best = slot
+            }
+        }
+        return best
+    }
+
     fun openCatchupForChannel(channel: ChannelItem) {
         val srv = _ui.value.servers.firstOrNull { it.profile.id == channel.serverId }
         val offset = srv?.profile?.epgOffsetMinutes ?: 0
         val res = epgEngine.resolve(offset, channel)
         val now = System.currentTimeMillis()
-        val xmltvPast = res.programs.filter { it.endUtcMs <= now }.sortedByDescending { it.startUtcMs }
+        val effOffsetMs = res.effectiveOffset(offset) * 60_000L
+        val archiveHorizonMs = (channel.archiveHours.takeIf { it > 0 } ?: 72) * 3_600_000L
+        val xmltvPast = res.programs
+            .filter {
+                !com.chosenplayer.tv.epg.ChannelNormalizer.isPlaceholderProgramTitle(it.title) &&
+                    it.startUtcMs <= (now - effOffsetMs) &&
+                    it.endUtcMs >= (now - effOffsetMs - archiveHorizonMs)
+            }
+            .sortedByDescending { it.startUtcMs }
 
         _ui.value = _ui.value.copy(
             contextMenuChannel = null,
@@ -1138,7 +1212,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (prov != null) {
             viewModelScope.launch {
                 val provPast = runCatching { prov.fetchCatchupPrograms(channel) }.getOrDefault(emptyList())
-                val merged = if (provPast.isNotEmpty()) provPast else xmltvPast
+                val provIsPlaceholder = provPast.isEmpty() ||
+                    com.chosenplayer.tv.epg.ChannelNormalizer.isPlaceholderCatchupList(provPast)
+                val merged = when {
+                    provIsPlaceholder && xmltvPast.isNotEmpty() -> {
+                        // Replace TimeShift placeholders with real XMLTV programs while attaching the overlapping Stalker slot's providerProgramId/providerCmd!
+                        xmltvPast.map { xp ->
+                            val slot = findBestOverlappingProviderSlot(provPast, xp)
+                            if (slot != null) {
+                                xp.copy(
+                                    providerProgramId = slot.providerProgramId.ifBlank { xp.providerProgramId },
+                                    providerCmd = slot.providerCmd.ifBlank { xp.providerCmd }
+                                )
+                            } else xp
+                        }
+                    }
+                    provPast.isNotEmpty() -> provPast
+                    else -> xmltvPast
+                }
                 _ui.value = _ui.value.copy(catchupLoading = false, catchupPrograms = merged)
             }
         } else {
@@ -1197,11 +1288,37 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun startRecordingChannel(channel: ChannelItem) {
         val prov = providers[channel.serverId] ?: return
+        val srv = _ui.value.servers.firstOrNull { it.profile.id == channel.serverId }
+        val customUa = srv?.profile?.customUserAgent ?: ""
         _ui.value = _ui.value.copy(contextMenuChannel = null, statusBanner = "Starting recording: ${channel.name}...")
+
+        // Single-Connection Live Tee: if this channel is already playing in ExoPlayer, tap it directly WITHOUT calling create_link again!
+        if (player.canAttachLiveTap(channel.uniqueKey)) {
+            recorder.startRecording(
+                channelKey = channel.uniqueKey,
+                channelName = channel.name,
+                streamUrl = player.currentUrl,
+                headers = emptyMap(),
+                customUserAgent = customUa,
+                livePlayer = player,
+                urlRefresher = { prov.resolveLiveUrl(channel) }
+            )
+            return
+        }
+
+        // Background / Scheduled recording: resolve fresh link and use Smart Multi-Header/HLS recorder
         viewModelScope.launch {
             try {
                 val (url, headers) = prov.resolveLiveUrl(channel)
-                recorder.startRecording(channel.uniqueKey, channel.name, url, headers)
+                recorder.startRecording(
+                    channelKey = channel.uniqueKey,
+                    channelName = channel.name,
+                    streamUrl = url,
+                    headers = headers,
+                    customUserAgent = customUa,
+                    livePlayer = null,
+                    urlRefresher = { prov.resolveLiveUrl(channel) }
+                )
                 _ui.value = _ui.value.copy(statusBanner = "● Recording: ${channel.name}")
             } catch (e: Throwable) {
                 _ui.value = _ui.value.copy(statusBanner = "Record error: ${e.message}")
@@ -1211,7 +1328,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun stopRecording() {
         recorder.stopRecording()
-        _ui.value = _ui.value.copy(contextMenuChannel = null, statusBanner = "Recording saved")
+        _ui.value = _ui.value.copy(contextMenuChannel = null)
     }
 
     fun playRecording(item: RecordingFileItem) {
@@ -1236,7 +1353,74 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun setArchiveSearch(q: String) {
+        val trimmed = q.trim()
+        archiveEpgSearchJob?.cancel()
+        if (trimmed.length < 2) {
+            _ui.value = _ui.value.copy(
+                archiveSearchQuery = q,
+                archiveSearchEpgHits = emptyMap(),
+                archiveSearchingEpg = false
+            )
+            return
+        }
         _ui.value = _ui.value.copy(archiveSearchQuery = q)
+        runArchiveEpgSearch(trimmed, immediate = false)
+    }
+
+    private fun runArchiveEpgSearch(trimmed: String, immediate: Boolean) {
+        val srv = _ui.value.servers.firstOrNull { it.profile.id == _ui.value.activeServerId && it.connected }
+            ?: _ui.value.servers.firstOrNull { it.connected }
+        if (srv == null) {
+            _ui.value = _ui.value.copy(archiveSearchEpgHits = emptyMap(), archiveSearchingEpg = false)
+            return
+        }
+        if (epgEngine.loadedSourceCount == 0) {
+            syncEpg(force = false)
+        }
+        val tokens = trimmed.lowercase(Locale.ROOT).split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (tokens.isEmpty()) {
+            _ui.value = _ui.value.copy(archiveSearchEpgHits = emptyMap(), archiveSearchingEpg = false)
+            return
+        }
+        val hiddenChs = _ui.value.hiddenChannels
+        val archiveChannels = srv.liveChannels.filter { it.hasArchive && it.uniqueKey !in hiddenChs }
+        if (archiveChannels.isEmpty()) {
+            _ui.value = _ui.value.copy(archiveSearchEpgHits = emptyMap(), archiveSearchingEpg = false)
+            return
+        }
+
+        archiveEpgSearchJob?.cancel()
+        _ui.value = _ui.value.copy(archiveSearchingEpg = true)
+        archiveEpgSearchJob = viewModelScope.launch {
+            try {
+                if (!immediate) delay(180)
+                val epgHits = withContext(Dispatchers.Default) {
+                    epgEngine.findMatchingProgramsForChannels(
+                        serverId = srv.profile.id,
+                        serverOffsetMinutes = srv.profile.epgOffsetMinutes,
+                        channels = archiveChannels,
+                        tokens = tokens,
+                        preferArchivePast = true
+                    )
+                }
+                if (_ui.value.archiveSearchQuery.trim() == trimmed) {
+                    _ui.value = _ui.value.copy(
+                        archiveSearchEpgHits = epgHits,
+                        archiveSearchingEpg = false
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                if (_ui.value.archiveSearchQuery.trim() == trimmed) {
+                    _ui.value = _ui.value.copy(archiveSearchingEpg = false)
+                }
+            } finally {
+                if (_ui.value.archiveSearchQuery.trim() == trimmed && _ui.value.archiveSearchingEpg) {
+                    _ui.value = _ui.value.copy(archiveSearchingEpg = false)
+                }
+            }
+        }
     }
 
     fun getArchiveChannels(): List<ChannelItem> {
@@ -1248,17 +1432,34 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val q = state.archiveSearchQuery.trim()
         val tokens = if (q.isNotEmpty()) q.lowercase(Locale.ROOT).split(Regex("\\s+")).filter { it.isNotEmpty() } else emptyList()
 
-        return activeSrv.liveChannels.filter { ch ->
+        val base = activeSrv.liveChannels.filter { ch ->
             if (!ch.hasArchive || ch.uniqueKey in hiddenChs) return@filter false
             if (tokens.isEmpty() && state.archiveCategoryId != "*") {
                 if (ch.categoryId != state.archiveCategoryId && state.archiveCategoryId !in ch.categoryIds) return@filter false
             }
-            if (tokens.isNotEmpty()) {
-                val hay = "${ch.name} ${ch.categoryName}".lowercase(Locale.ROOT)
-                if (!tokens.all { hay.contains(it) }) return@filter false
-            }
             true
         }
+
+        if (tokens.isEmpty()) return base
+
+        val epgHits = state.archiveSearchEpgHits
+        val now = System.currentTimeMillis() - activeSrv.profile.epgOffsetMinutes * 60_000L
+        val matched = ArrayList<Pair<Int, ChannelItem>>()
+        for (ch in base) {
+            val hay = "${ch.name} ${ch.categoryName}".lowercase(Locale.ROOT)
+            val nameMatch = tokens.all { hay.contains(it) }
+            val epgProg = epgHits[ch.uniqueKey]
+            if (!nameMatch && epgProg == null) continue
+
+            val rank = when {
+                epgProg != null && (epgProg.isLiveAt(now) || epgProg.startUtcMs <= now) -> 0
+                nameMatch -> 1
+                else -> 2
+            }
+            matched.add(rank to ch)
+        }
+        matched.sortWith(compareBy<Pair<Int, ChannelItem>> { it.first }.thenBy { it.second.name.lowercase(Locale.ROOT) })
+        return matched.take(500).map { it.second }
     }
 
     // ==================== LIVE SPORTS GUIDE ====================
@@ -1411,6 +1612,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     activeServerId = srvId,
                     vodCategoryId = categoryId,
                     vodSearchQuery = searchQuery,
+                    vodWatchlistOnly = false,
                     vodItems = cached.first,
                     vodHasMore = cached.second,
                     vodNextPage = cached.third,
@@ -1430,6 +1632,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             vodSearching = false,
             vodCategoryId = categoryId,
             vodSearchQuery = searchQuery,
+            vodWatchlistOnly = false,
             vodNextPage = 1,
             vodHasMore = false,
             vodSuggestions = if (trimmed.length < 2) emptyList() else _ui.value.vodSuggestions
@@ -1544,6 +1747,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun playVod(item: VodItem, startPositionMs: Long = 0L) {
         val prov = providers[item.serverId] ?: return
+        player.pollProgress(force = true)
+        saveActiveVodProgressIfNeeded()
         vod403RetriedKey = "" 
         val srv = _ui.value.servers.firstOrNull { it.profile.id == item.serverId }
         val wasPlaying = player.state.value.isPlaying || _ui.value.previewingChannelKey != null
@@ -1558,7 +1763,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             playingSeries = null,
             playingEpisode = null,
             isFullscreen = true,
-            statusBanner = "Loading ${item.name}..."
+            statusBanner = if (startPositionMs > 10_000L) "▶ ${com.chosenplayer.tv.i18n.Loc.t("Resume", _ui.value.language)}: ${item.name} (${formatResumeClock(startPositionMs)})" else "Loading ${item.name}..."
         )
         playbackJob = viewModelScope.launch {
             try {
@@ -1633,6 +1838,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     activeServerId = srvId,
                     seriesCategoryId = categoryId,
                     seriesSearchQuery = searchQuery,
+                    seriesWatchlistOnly = false,
                     seriesItems = cached.first,
                     seriesHasMore = cached.second,
                     seriesNextPage = cached.third,
@@ -1652,6 +1858,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             seriesSearching = false,
             seriesCategoryId = categoryId,
             seriesSearchQuery = searchQuery,
+            seriesWatchlistOnly = false,
             seriesNextPage = 1,
             seriesHasMore = false,
             seriesSuggestions = if (trimmed.length < 2) emptyList() else _ui.value.seriesSuggestions
@@ -1750,7 +1957,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         seriesLoadJob = viewModelScope.launch {
             try {
                 val seas = runCatching { prov.getSeasons(item) }.getOrDefault(emptyList())
-                val firstSeason = seas.firstOrNull()
+                val latestProg = getSeriesLatestProgress(item.serverId, item.id)
+                val firstSeason = (if (latestProg != null) seas.firstOrNull { it.seasonNumber == latestProg.seasonNumber } else null)
+                    ?: seas.firstOrNull()
                 _ui.value = _ui.value.copy(
                     seasonsLoading = false,
                     seasons = seas,
@@ -1795,14 +2004,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun playEpisode(series: SeriesItem, ep: EpisodeItem, startPositionMs: Long = 0L) {
+    fun playEpisode(series: SeriesItem, ep: EpisodeItem, startPositionMs: Long = -1L) {
         val prov = providers[ep.serverId] ?: return
+        player.pollProgress(force = true)
+        saveActiveVodProgressIfNeeded()
         vod403RetriedKey = "" 
         val srv = _ui.value.servers.firstOrNull { it.profile.id == ep.serverId }
         val wasPlaying = player.state.value.isPlaying || _ui.value.previewingChannelKey != null
         val epTitle = "${series.name} · S%02dE%02d".format(ep.seasonNumber, ep.episodeNumber)
-        val epKey = "${ep.serverId}|ep|${ep.seriesId}|${ep.seasonNumber}|${ep.episodeNumber}"
-        val resumeMs = if (startPositionMs > 0L) startPositionMs else (_ui.value.watchProgress[epKey]?.positionMs ?: 0L)
+        val effSeriesId = ep.seriesId.ifBlank { series.id }
+        val epKey = "${ep.serverId}|ep|$effSeriesId|${ep.seasonNumber}|${ep.episodeNumber}"
+        val altEpKey = "${ep.serverId}|ep|${series.id}|${ep.seasonNumber}|${ep.episodeNumber}"
+        val resumeMs = when {
+            startPositionMs >= 0L -> startPositionMs
+            else -> _ui.value.watchProgress[epKey]?.positionMs ?: _ui.value.watchProgress[altEpKey]?.positionMs ?: 0L
+        }
         playbackJob?.cancel()
         player.prepareLoading(epTitle, ep.title, isLive = false)
         _ui.value = _ui.value.copy(
@@ -2060,7 +2276,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val pState = player.state.value
         if (pState.isLive) return
         val prog = player.progress.value
-        if (prog.durationMs < 60_000L || prog.positionMs < 15_000L) return
+        if (prog.durationMs < 60_000L || prog.positionMs < 10_000L) return
 
         val frac = prog.positionMs.toFloat() / prog.durationMs.toFloat()
         val nextMap = _ui.value.watchProgress.toMutableMap()
@@ -2081,13 +2297,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     posterUrl = mov.posterUrl,
                     positionMs = prog.positionMs,
                     durationMs = prog.durationMs,
-                    updatedAtMs = System.currentTimeMillis()
+                    updatedAtMs = System.currentTimeMillis(),
+                    cmd = mov.cmd,
+                    streamUrl = mov.streamUrl,
+                    containerExtension = mov.containerExtension
                 )
             }
         } else if (st.playingMediaKind == "series" && st.playingSeries != null && st.playingEpisode != null) {
             val ser = st.playingSeries
             val ep = st.playingEpisode
-            val epKey = "${ep.serverId}|ep|${ep.seriesId}|${ep.seasonNumber}|${ep.episodeNumber}"
+            val effSeriesId = ep.seriesId.ifBlank { ser.id }
+            val epKey = "${ep.serverId}|ep|$effSeriesId|${ep.seasonNumber}|${ep.episodeNumber}"
             if (frac >= 0.90f) {
                 nextMap.remove(epKey)
                 nextWatched.add(epKey)
@@ -2105,7 +2325,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     durationMs = prog.durationMs,
                     seasonNumber = ep.seasonNumber,
                     episodeNumber = ep.episodeNumber,
-                    updatedAtMs = System.currentTimeMillis()
+                    updatedAtMs = System.currentTimeMillis(),
+                    cmd = ep.cmd,
+                    streamUrl = ep.streamUrl,
+                    containerExtension = ep.containerExtension
                 )
             }
         } else {
@@ -2117,6 +2340,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _ui.value = _ui.value.copy(watchProgress = nextMap, watchedEpisodes = nextWatched)
     }
 
+    private fun formatResumeClock(ms: Long): String {
+        val totalSec = (ms / 1000L).coerceAtLeast(0L)
+        val h = totalSec / 3600L
+        val m = (totalSec % 3600L) / 60L
+        val s = totalSec % 60L
+        return if (h > 0L) "%d:%02d:%02d".format(h, m, s) else "%02d:%02d".format(m, s)
+    }
+
     fun getContinueWatchingForType(mediaType: String): List<WatchProgressEntry> {
         return _ui.value.watchProgress.values
             .filter { it.mediaType == mediaType }
@@ -2124,22 +2355,88 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             .take(12)
     }
 
+    fun getSeriesLatestProgress(serverId: String, seriesId: String): WatchProgressEntry? {
+        if (serverId.isBlank() || seriesId.isBlank()) return null
+        return _ui.value.watchProgress.values
+            .filter {
+                it.mediaType == "episode" &&
+                    it.serverId == serverId &&
+                    it.positionMs > 10_000L &&
+                    (it.seriesId == seriesId || it.mediaKey.startsWith("$serverId|ep|$seriesId|"))
+            }
+            .maxByOrNull { it.updatedAtMs }
+    }
+
+    fun toggleVodWatchlistMode() {
+        _ui.value = _ui.value.copy(vodWatchlistOnly = !_ui.value.vodWatchlistOnly)
+    }
+
+    fun toggleSeriesWatchlistMode() {
+        _ui.value = _ui.value.copy(seriesWatchlistOnly = !_ui.value.seriesWatchlistOnly)
+    }
+
     fun toggleWatchlistVod(movie: VodItem) {
         val next = _ui.value.watchlist.toMutableList()
         val idx = next.indexOfFirst { it.mediaKey == movie.uniqueKey }
-        if (idx >= 0) next.removeAt(idx)
-        else next.add(0, WatchlistEntry(movie.uniqueKey, movie.serverId, "vod", movie.id, movie.name, movie.posterUrl, movie.year, movie.rating))
+        val lang = _ui.value.language
+        val banner = if (idx >= 0) {
+            next.removeAt(idx)
+            "${com.chosenplayer.tv.i18n.Loc.t("Removed from Watchlist", lang)}: ${movie.name}"
+        } else {
+            next.add(
+                0,
+                WatchlistEntry(
+                    mediaKey = movie.uniqueKey,
+                    serverId = movie.serverId,
+                    mediaType = "vod",
+                    itemId = movie.id,
+                    title = movie.name,
+                    posterUrl = movie.posterUrl,
+                    year = movie.year,
+                    rating = movie.rating,
+                    originalName = movie.originalName,
+                    categoryId = movie.categoryId,
+                    categoryName = movie.categoryName,
+                    cmd = movie.cmd,
+                    streamUrl = movie.streamUrl,
+                    containerExtension = movie.containerExtension
+                )
+            )
+            "★ ${com.chosenplayer.tv.i18n.Loc.t("Added to Watchlist", lang)}: ${movie.name}"
+        }
         storage.saveWatchlist(next)
-        _ui.value = _ui.value.copy(watchlist = next)
+        _ui.value = _ui.value.copy(watchlist = next, statusBanner = banner)
     }
 
     fun toggleWatchlistSeries(series: SeriesItem) {
         val next = _ui.value.watchlist.toMutableList()
         val idx = next.indexOfFirst { it.mediaKey == series.uniqueKey }
-        if (idx >= 0) next.removeAt(idx)
-        else next.add(0, WatchlistEntry(series.uniqueKey, series.serverId, "series", series.id, series.name, series.posterUrl, series.year, series.rating))
+        val lang = _ui.value.language
+        val banner = if (idx >= 0) {
+            next.removeAt(idx)
+            "${com.chosenplayer.tv.i18n.Loc.t("Removed from Watchlist", lang)}: ${series.name}"
+        } else {
+            next.add(
+                0,
+                WatchlistEntry(
+                    mediaKey = series.uniqueKey,
+                    serverId = series.serverId,
+                    mediaType = "series",
+                    itemId = series.id,
+                    title = series.name,
+                    posterUrl = series.posterUrl,
+                    year = series.year,
+                    rating = series.rating,
+                    originalName = series.originalName,
+                    categoryId = series.categoryId,
+                    categoryName = series.categoryName,
+                    cmd = series.cmd
+                )
+            )
+            "★ ${com.chosenplayer.tv.i18n.Loc.t("Added to Watchlist", lang)}: ${series.name}"
+        }
         storage.saveWatchlist(next)
-        _ui.value = _ui.value.copy(watchlist = next)
+        _ui.value = _ui.value.copy(watchlist = next, statusBanner = banner)
     }
 
     fun resumeVodFromEntry(entry: WatchProgressEntry) {
@@ -2153,38 +2450,120 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 id = entry.itemId,
                 name = entry.title,
                 categoryName = entry.subtitle,
-                posterUrl = entry.posterUrl
+                posterUrl = entry.posterUrl,
+                cmd = entry.cmd,
+                streamUrl = entry.streamUrl,
+                containerExtension = entry.containerExtension
             )
             playVod(stub, startPositionMs = entry.positionMs)
         }
     }
 
-    fun openWatchlistVod(entry: WatchlistEntry) {
-        val cached = loadedVodCache[entry.serverId]?.get(entry.mediaKey)
+    fun resumeSeriesFromProgress(series: SeriesItem, progress: WatchProgressEntry) {
+        val prov = providers[series.serverId] ?: return
+        val canDirectPlay = progress.streamUrl.isNotBlank() ||
+            (prov.type != SourceType.STALKER && progress.itemId.isNotBlank()) ||
+            (prov.type == SourceType.STALKER && progress.cmd.isNotBlank())
+        if (canDirectPlay) {
+            val epTitle = progress.subtitle.substringAfter("· ", progress.subtitle).ifBlank {
+                "Episode ${progress.episodeNumber}"
+            }
+            val ep = EpisodeItem(
+                serverId = series.serverId,
+                seriesId = series.id,
+                seasonNumber = progress.seasonNumber,
+                episodeNumber = progress.episodeNumber,
+                id = progress.itemId,
+                title = epTitle,
+                streamUrl = progress.streamUrl,
+                cmd = progress.cmd,
+                containerExtension = progress.containerExtension
+            )
+            _ui.value = _ui.value.copy(
+                statusBanner = "▶ ${com.chosenplayer.tv.i18n.Loc.t("Resume", _ui.value.language)}: ${series.name} S%02dE%02d (${formatResumeClock(progress.positionMs)})".format(progress.seasonNumber, progress.episodeNumber)
+            )
+            playEpisode(series, ep, startPositionMs = progress.positionMs)
+            return
+        }
+
+        // Legacy saved progress without cmd/streamUrl: resolve exact season & episode from portal, then auto-resume!
+        _ui.value = _ui.value.copy(
+            statusBanner = "▶ ${com.chosenplayer.tv.i18n.Loc.t("Resume", _ui.value.language)}: ${series.name} S%02dE%02d...".format(progress.seasonNumber, progress.episodeNumber)
+        )
+        seriesLoadJob?.cancel()
+        seriesLoadJob = viewModelScope.launch {
+            val seas = runCatching { prov.getSeasons(series) }.getOrDefault(emptyList())
+            val targetSeason = seas.firstOrNull { it.seasonNumber == progress.seasonNumber } ?: seas.firstOrNull()
+            if (targetSeason != null) {
+                val eps = targetSeason.preloadedEpisodes.ifEmpty {
+                    runCatching { prov.getEpisodes(series, targetSeason) }.getOrDefault(emptyList())
+                }
+                val targetEp = eps.firstOrNull { it.episodeNumber == progress.episodeNumber }
+                    ?: eps.firstOrNull { it.id == progress.itemId }
+                if (targetEp != null) {
+                    playEpisode(series, targetEp, startPositionMs = progress.positionMs)
+                    return@launch
+                }
+            }
+            openSeriesDetails(series)
+        }
+    }
+
+    private fun resolveWatchlistVodItem(entry: WatchlistEntry): VodItem {
+        val prog = _ui.value.watchProgress[entry.mediaKey]
+        return loadedVodCache[entry.serverId]?.get(entry.mediaKey)
             ?: _ui.value.vodItems.firstOrNull { it.uniqueKey == entry.mediaKey }
             ?: VodItem(
                 serverId = entry.serverId,
                 id = entry.itemId,
                 name = entry.title,
+                originalName = entry.originalName,
+                categoryId = entry.categoryId,
+                categoryName = entry.categoryName,
                 posterUrl = entry.posterUrl,
                 year = entry.year,
-                rating = entry.rating
+                rating = entry.rating,
+                cmd = entry.cmd.ifBlank { prog?.cmd ?: "" },
+                streamUrl = entry.streamUrl.ifBlank { prog?.streamUrl ?: "" },
+                containerExtension = entry.containerExtension.ifBlank { prog?.containerExtension ?: "mp4" }
             )
-        openVodDetails(cached)
     }
 
-    fun openWatchlistSeries(entry: WatchlistEntry) {
-        val cached = loadedSeriesCache[entry.serverId]?.get(entry.mediaKey)
+    private fun resolveWatchlistSeriesItem(entry: WatchlistEntry): SeriesItem {
+        return loadedSeriesCache[entry.serverId]?.get(entry.mediaKey)
             ?: _ui.value.seriesItems.firstOrNull { it.uniqueKey == entry.mediaKey }
             ?: SeriesItem(
                 serverId = entry.serverId,
                 id = entry.itemId,
                 name = entry.title,
+                originalName = entry.originalName,
+                categoryId = entry.categoryId,
+                categoryName = entry.categoryName,
                 posterUrl = entry.posterUrl,
                 year = entry.year,
-                rating = entry.rating
+                rating = entry.rating,
+                cmd = entry.cmd
             )
-        openSeriesDetails(cached)
+    }
+
+    fun openWatchlistVod(entry: WatchlistEntry, forceDetails: Boolean = false) {
+        val item = resolveWatchlistVodItem(entry)
+        val resumeMs = _ui.value.watchProgress[entry.mediaKey]?.positionMs ?: 0L
+        if (!forceDetails && resumeMs > 10_000L && providers.containsKey(item.serverId)) {
+            playVod(item, startPositionMs = resumeMs)
+        } else {
+            openVodDetails(item)
+        }
+    }
+
+    fun openWatchlistSeries(entry: WatchlistEntry, forceDetails: Boolean = false) {
+        val item = resolveWatchlistSeriesItem(entry)
+        val latest = getSeriesLatestProgress(entry.serverId, entry.itemId)
+        if (!forceDetails && latest != null && latest.positionMs > 10_000L && providers.containsKey(item.serverId)) {
+            resumeSeriesFromProgress(item, latest)
+        } else {
+            openSeriesDetails(item)
+        }
     }
 
     // ==================== v2.0 SLEEP TIMER & EXTERNAL PLAYER ====================
@@ -2394,7 +2773,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         title = ch.name,
                         subtitle = ch.categoryName,
                         isLive = true,
-                        customUserAgent = srv?.profile?.customUserAgent ?: ""
+                        customUserAgent = srv?.profile?.customUserAgent ?: "",
+                        liveChannelKey = ch.uniqueKey
                     )
                 }
             } catch (_: Throwable) {
@@ -2703,6 +3083,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         super.onCleared()
+        runCatching {
+            player.pollProgress(force = true)
+            saveActiveVodProgressIfNeeded()
+        }
         runCatching { pairingServer?.stop() }
         pairingServer = null
         recorder.stopRecording()

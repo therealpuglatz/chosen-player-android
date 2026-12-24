@@ -68,6 +68,9 @@ class AppStorage(private val context: Context) {
     fun loadReminders(): List<ProgramReminder> = readOrDefault("reminders.json", emptyList())
     fun saveReminders(list: List<ProgramReminder>) = write("reminders.json", list)
 
+    fun loadServerRecipes(): Map<String, ServerRecipe> = readOrDefault("server-recipes.json", emptyMap())
+    fun saveServerRecipes(map: Map<String, ServerRecipe>) = write("server-recipes.json", map)
+
     fun exportBackup(bundle: BackupBundle): File {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val encoded = json.encodeToString(bundle)

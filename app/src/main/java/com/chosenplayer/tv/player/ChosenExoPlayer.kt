@@ -18,6 +18,8 @@ import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
@@ -41,6 +43,12 @@ import java.io.File
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
+
+class ExoStreamTap(
+    val channelKey: String,
+    val onBytes: (ByteArray, Int, Int) -> Unit,
+    val onStreamSwitchedOrStopped: () -> Unit
+)
 
 data class MediaTrackOption(
     val groupIndex: Int,
@@ -163,9 +171,110 @@ class ChosenExoPlayer(private val context: Context) {
     @Volatile private var useNativeHttp: Boolean = false
     @Volatile private var configuredGlobalUa: String = ""
     @Volatile private var configuredAudioOffsetMs: Int = 0
+    @Volatile var activeLiveChannelKey: String = ""
+        private set
+    @Volatile private var activeRecordingTap: ExoStreamTap? = null
+
+    private inner class RecordingTeeDataSource(
+        private val upstream: DataSource
+    ) : DataSource {
+        private var shouldTee: Boolean = false
+        private var inspectedFirstChunk: Boolean = false
+
+        override fun addTransferListener(transferListener: TransferListener) {
+            upstream.addTransferListener(transferListener)
+        }
+
+        override fun open(dataSpec: DataSpec): Long {
+            val len = upstream.open(dataSpec)
+            val uriStr = (upstream.uri ?: dataSpec.uri).toString().lowercase(Locale.ROOT)
+            val ct = upstream.responseHeaders.entries
+                .firstOrNull { it.key.equals("Content-Type", ignoreCase = true) }
+                ?.value?.joinToString(";")?.lowercase(Locale.ROOT).orEmpty()
+            val isMetaOrPlaylist = uriStr.contains(".m3u8") ||
+                uriStr.contains(".m3u") ||
+                uriStr.contains(".mpd") ||
+                uriStr.contains(".srt") ||
+                uriStr.contains(".vtt") ||
+                ct.contains("mpegurl") ||
+                ct.contains("dash+xml") ||
+                ct.startsWith("text/")
+            shouldTee = !isMetaOrPlaylist
+            inspectedFirstChunk = false
+            return len
+        }
+
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+            val n = upstream.read(buffer, offset, length)
+            if (n > 0 && shouldTee) {
+                if (!inspectedFirstChunk) {
+                    inspectedFirstChunk = true
+                    val head = String(buffer, offset, minOf(n, 16), Charsets.US_ASCII).trimStart()
+                    if (head.startsWith("#EXTM3U") || head.startsWith("<!DOCTYPE", true) ||
+                        head.startsWith("<html", true) || head.startsWith("<MPD", true) ||
+                        head.startsWith("WEBVTT", true)
+                    ) {
+                        shouldTee = false
+                    }
+                }
+                if (shouldTee) {
+                    val tap = activeRecordingTap
+                    if (tap != null && _state.value.isLive && activeLiveChannelKey == tap.channelKey) {
+                        runCatching { tap.onBytes(buffer, offset, n) }
+                    }
+                }
+            }
+            return n
+        }
+
+        override fun getUri(): Uri? = upstream.uri
+
+        override fun getResponseHeaders(): Map<String, List<String>> = upstream.responseHeaders
+
+        override fun close() {
+            shouldTee = false
+            inspectedFirstChunk = false
+            upstream.close()
+        }
+    }
 
     private val dynamicHttpFactory = DataSource.Factory {
-        if (useNativeHttp) nativeHttpFactory.createDataSource() else okHttpFactory.createDataSource()
+        val raw = if (useNativeHttp) nativeHttpFactory.createDataSource() else okHttpFactory.createDataSource()
+        RecordingTeeDataSource(raw)
+    }
+
+    fun canAttachLiveTap(channelKey: String): Boolean {
+        val st = _state.value
+        return channelKey.isNotBlank() &&
+            activeLiveChannelKey == channelKey &&
+            st.isLive &&
+            currentUrl.startsWith("http", ignoreCase = true) &&
+            (st.isPlaying || st.isBuffering)
+    }
+
+    fun attachLiveTap(tap: ExoStreamTap): Boolean {
+        if (!canAttachLiveTap(tap.channelKey)) return false
+        val prev = activeRecordingTap
+        activeRecordingTap = tap
+        if (prev != null && prev !== tap) {
+            runCatching { prev.onStreamSwitchedOrStopped() }
+        }
+        return true
+    }
+
+    fun detachLiveTap(tap: ExoStreamTap?) {
+        if (tap == null) return
+        if (activeRecordingTap === tap) {
+            activeRecordingTap = null
+        }
+    }
+
+    private fun notifyTapIfChannelChanged(nextLiveChannelKey: String) {
+        val tap = activeRecordingTap ?: return
+        if (nextLiveChannelKey != tap.channelKey) {
+            activeRecordingTap = null
+            runCatching { tap.onStreamSwitchedOrStopped() }
+        }
     }
 
     private val dataSourceFactory = DefaultDataSource.Factory(context, dynamicHttpFactory)
@@ -313,6 +422,7 @@ class ChosenExoPlayer(private val context: Context) {
                 }
                 val causeMsg = error.cause?.message?.take(120)
                 val detail = listOfNotNull(error.errorCodeName, causeMsg).joinToString(": ")
+                notifyTapIfChannelChanged("")
                 _state.value = _state.value.copy(
                     isBuffering = false,
                     isPlaying = false,
@@ -444,7 +554,10 @@ class ChosenExoPlayer(private val context: Context) {
         return if (raw != C.TIME_UNSET && raw > 0L) raw else 0L
     }
 
-    fun prepareLoading(title: String, subtitle: String, isLive: Boolean) {
+    fun prepareLoading(title: String, subtitle: String, isLive: Boolean, liveChannelKey: String = "") {
+        val nextKey = if (isLive) liveChannelKey else ""
+        notifyTapIfChannelChanged(nextKey)
+        activeLiveChannelKey = nextKey
         cancelStallWatchdog()
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
@@ -486,8 +599,12 @@ class ChosenExoPlayer(private val context: Context) {
         externalSubtitleFile: File? = null,
         externalSubtitleLang: String = "he",
         startPositionMs: Long = 0L,
-        customUserAgent: String = ""
+        customUserAgent: String = "",
+        liveChannelKey: String = ""
     ) {
+        val nextKey = if (isLive) liveChannelKey else ""
+        notifyTapIfChannelChanged(nextKey)
+        activeLiveChannelKey = nextKey
         val cleanUrl = url.trim()
         val lower = cleanUrl.lowercase()
         if (!(lower.startsWith("http://") || lower.startsWith("https://") || lower.startsWith("rtsp://") || lower.startsWith("file://"))) {
@@ -609,7 +726,8 @@ class ChosenExoPlayer(private val context: Context) {
             isLive = st.isLive,
             externalSubtitleFile = file,
             externalSubtitleLang = language,
-            startPositionMs = if (st.isLive) 0L else resumePos
+            startPositionMs = if (st.isLive) 0L else resumePos,
+            liveChannelKey = activeLiveChannelKey
         )
     }
 
@@ -626,6 +744,8 @@ class ChosenExoPlayer(private val context: Context) {
     }
 
     fun stop() {
+        notifyTapIfChannelChanged("")
+        activeLiveChannelKey = ""
         cancelStallWatchdog()
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
@@ -715,6 +835,8 @@ class ChosenExoPlayer(private val context: Context) {
     }
 
     fun release() {
+        notifyTapIfChannelChanged("")
+        activeLiveChannelKey = ""
         cancelStallWatchdog()
         exoPlayer.release()
     }

@@ -410,15 +410,22 @@ fun VodDetailsDialog(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    val resumeBadge = if (resumePositionMs > 10_000L) {
+                        val sec = resumePositionMs / 1000L
+                        val h = sec / 3600L
+                        val m = (sec % 3600L) / 60L
+                        val s = sec % 60L
+                        if (h > 0L) "%d:%02d:%02d".format(h, m, s) else "%02d:%02d".format(m, s)
+                    } else ""
                     TvActionButton(
-                        text = if (resumePositionMs > 15_000L) Loc.t("Resume", lang) else Loc.t("Play Movie", lang),
+                        text = if (resumeBadge.isNotEmpty()) "${Loc.t("Resume", lang)} ($resumeBadge)" else Loc.t("Play Movie", lang),
                         icon = Icons.Default.PlayArrow,
                         accentColor = RoyalGold,
                         contentColor = NavyDeep,
                         modifier = Modifier.focusRequester(playFocus),
                         onClick = onPlay
                     )
-                    if (resumePositionMs > 15_000L) {
+                    if (resumePositionMs > 10_000L) {
                         TvActionButton(
                             text = Loc.t("Start Over", lang),
                             accentColor = NavySurface,
@@ -466,10 +473,14 @@ fun SeriesDetailsDialog(
     selectedSeason: SeasonItem?,
     episodes: List<EpisodeItem>,
     watchedEpisodes: Set<String>,
+    watchProgress: Map<String, WatchProgressEntry> = emptyMap(),
+    latestProgress: WatchProgressEntry? = null,
     inWatchlist: Boolean,
     lang: String,
     onSelectSeason: (SeasonItem) -> Unit,
     onPlayEpisode: (EpisodeItem) -> Unit,
+    onPlayEpisodeFromStart: (EpisodeItem) -> Unit = onPlayEpisode,
+    onResumeLatest: (() -> Unit)? = null,
     onToggleWatchlist: () -> Unit,
     onSearchEpisodeSubtitles: (EpisodeItem) -> Unit,
     onDismiss: () -> Unit
@@ -531,6 +542,20 @@ fun SeriesDetailsDialog(
                             fontWeight = FontWeight.ExtraBold
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (latestProgress != null && onResumeLatest != null && latestProgress.positionMs > 10_000L) {
+                                val sec = latestProgress.positionMs / 1000L
+                                val h = sec / 3600L
+                                val m = (sec % 3600L) / 60L
+                                val s = sec % 60L
+                                val clk = if (h > 0L) "%d:%02d:%02d".format(h, m, s) else "%02d:%02d".format(m, s)
+                                TvActionButton(
+                                    text = "${Loc.t("Resume", lang)} S%02dE%02d ($clk)".format(latestProgress.seasonNumber, latestProgress.episodeNumber),
+                                    icon = Icons.Default.PlayArrow,
+                                    accentColor = RoyalGold,
+                                    contentColor = NavyDeep,
+                                    onClick = onResumeLatest
+                                )
+                            }
                             TvActionButton(
                                 text = if (inWatchlist) "✓ ${Loc.t("In Watchlist", lang)}" else "+ ${Loc.t("Watchlist", lang)}",
                                 accentColor = if (inWatchlist) TurqAccent else NavySurface,
@@ -630,33 +655,60 @@ fun SeriesDetailsDialog(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
+                                val epKey = "${ep.serverId}|ep|${ep.seriesId.ifBlank { series.id }}|${ep.seasonNumber}|${ep.episodeNumber}"
+                                val altKey = "${ep.serverId}|ep|${series.id}|${ep.seasonNumber}|${ep.episodeNumber}"
+                                val isWatched = epKey in watchedEpisodes || altKey in watchedEpisodes
+                                val epProg = watchProgress[epKey] ?: watchProgress[altKey]
+                                val hasResume = epProg != null && epProg.positionMs > 10_000L
                                 TvFocusCard(
                                     onClick = { onPlayEpisode(ep) },
+                                    onLongClick = if (hasResume) { { onPlayEpisodeFromStart(ep) } } else null,
                                     modifier = Modifier.weight(1f)
                                 ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
                                     ) {
-                                        val epKey = "${ep.serverId}|ep|${ep.seriesId}|${ep.seasonNumber}|${ep.episodeNumber}"
-                                        val isWatched = epKey in watchedEpisodes
-                                        Text(
-                                            text = (if (isWatched) "✓ " else "") + "S${ep.seasonNumber} E${ep.episodeNumber}",
-                                            color = if (isWatched) TurqBright else RoyalGold,
-                                            fontWeight = FontWeight.Black,
-                                            fontSize = 13.sp
-                                        )
-                                        Text(
-                                            text = ep.title,
-                                            color = Color.White,
-                                            fontSize = 14.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        Icon(Icons.Default.PlayArrow, contentDescription = null, tint = TurqBright, modifier = Modifier.size(20.dp))
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                        ) {
+                                            Text(
+                                                text = (if (isWatched) "✓ " else if (hasResume) "▶ " else "") + "S${ep.seasonNumber} E${ep.episodeNumber}",
+                                                color = if (isWatched) TurqBright else RoyalGold,
+                                                fontWeight = FontWeight.Black,
+                                                fontSize = 13.sp
+                                            )
+                                            Text(
+                                                text = ep.title,
+                                                color = Color.White,
+                                                fontSize = 14.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            if (hasResume && epProg != null) {
+                                                val sec = epProg.positionMs / 1000L
+                                                val m = sec / 60L
+                                                val s = sec % 60L
+                                                Text(
+                                                    text = "%d:%02d".format(m, s),
+                                                    color = RoyalGoldLight,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.ExtraBold
+                                                )
+                                            }
+                                            Icon(Icons.Default.PlayArrow, contentDescription = null, tint = TurqBright, modifier = Modifier.size(20.dp))
+                                        }
+                                        if (hasResume && epProg != null && epProg.progressFraction > 0f) {
+                                            LinearProgressIndicator(
+                                                progress = { epProg.progressFraction },
+                                                color = RoyalGold,
+                                                trackColor = NavyDeep,
+                                                modifier = Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp))
+                                            )
+                                        }
                                     }
                                 }
                                 TvActionButton(
@@ -1118,11 +1170,21 @@ fun CatchupArchiveDialog(
     loading: Boolean,
     programs: List<EpgProgram>,
     lang: String,
+    initialFilter: String = "",
     onPlayProgram: (ChannelItem, EpgProgram) -> Unit,
     onDismiss: () -> Unit
 ) {
     if (channel == null) return
     val timeFmt = remember { SimpleDateFormat("dd/MM HH:mm", Locale.getDefault()) }
+    var filterQuery by remember(channel.uniqueKey, initialFilter) { mutableStateOf(initialFilter) }
+    val filteredPrograms = remember(programs, filterQuery) {
+        val tokens = filterQuery.trim().lowercase(Locale.ROOT).split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (tokens.isEmpty()) programs
+        else programs.filter { p ->
+            val hay = "${p.title} ${p.description}".lowercase(Locale.ROOT)
+            tokens.all { hay.contains(it) }
+        }
+    }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -1158,6 +1220,35 @@ fun CatchupArchiveDialog(
                 )
             }
 
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = filterQuery,
+                    onValueChange = { filterQuery = it },
+                    placeholder = { Text(Loc.t("Filter archive programs...", lang), color = TextMuted, fontSize = 12.sp) },
+                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = RoyalGold, modifier = Modifier.size(18.dp)) },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = RoyalGold,
+                        unfocusedBorderColor = NavyBorder,
+                        focusedTextColor = Color.White,
+                        unfocusedTextColor = TextPrimary
+                    ),
+                    modifier = Modifier.weight(1f).height(46.dp)
+                )
+                if (filterQuery.isNotEmpty()) {
+                    TvActionButton(
+                        text = Loc.t("Clear", lang),
+                        icon = Icons.Default.Close,
+                        accentColor = NavySurface,
+                        onClick = { filterQuery = "" }
+                    )
+                }
+            }
+
             if (loading && programs.isEmpty()) {
                 Box(
                     modifier = Modifier.fillMaxWidth().height(180.dp),
@@ -1171,12 +1262,16 @@ fun CatchupArchiveDialog(
                         Text(Loc.t("Loading archive...", lang), color = TextMuted, fontSize = 13.sp)
                     }
                 }
-            } else if (programs.isEmpty()) {
+            } else if (filteredPrograms.isEmpty()) {
                 Box(
                     modifier = Modifier.fillMaxWidth().height(140.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(Loc.t("No archive programs", lang), color = TextMuted, fontSize = 14.sp)
+                    Text(
+                        text = if (filterQuery.isNotBlank() && programs.isNotEmpty()) Loc.t("No matching archive programs", lang) else Loc.t("No archive programs", lang),
+                        color = TextMuted,
+                        fontSize = 14.sp
+                    )
                 }
             } else {
                 if (loading) {
@@ -1186,7 +1281,7 @@ fun CatchupArchiveDialog(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    itemsIndexed(programs, key = { idx, p -> "${idx}_${p.startUtcMs}" }) { _, prog ->
+                    itemsIndexed(filteredPrograms, key = { idx, p -> "${idx}_${p.startUtcMs}" }) { _, prog ->
                         TvFocusCard(
                             onClick = { onPlayProgram(channel, prog) },
                             modifier = Modifier.fillMaxWidth()

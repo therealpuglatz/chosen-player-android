@@ -221,7 +221,10 @@ data class WatchProgressEntry(
     val durationMs: Long = 0L,
     val seasonNumber: Int = 0,
     val episodeNumber: Int = 0,
-    val updatedAtMs: Long = 0L
+    val updatedAtMs: Long = 0L,
+    val cmd: String = "",
+    val streamUrl: String = "",
+    val containerExtension: String = "mp4"
 ) {
     val progressFraction: Float
         get() = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
@@ -236,7 +239,13 @@ data class WatchlistEntry(
     val title: String = "",
     val posterUrl: String = "",
     val year: String = "",
-    val rating: String = ""
+    val rating: String = "",
+    val originalName: String = "",
+    val categoryId: String = "",
+    val categoryName: String = "",
+    val cmd: String = "",
+    val streamUrl: String = "",
+    val containerExtension: String = "mp4"
 )
 
 @Serializable
@@ -323,4 +332,18 @@ data class UpdateReleaseInfo(
     val apkDownloadUrl: String,
     val apkSizeBytes: Long,
     val hasUpdate: Boolean
+)
+
+@Serializable
+data class ServerRecipe(
+    val serverId: String = "",
+    val resolvedEndpoint: String = "",
+    val seriesUsesVodModule: Boolean = false,
+    val vodVariant: Int = -1,
+    val vodUsesFileLookup: Boolean = false,
+    val epVariant: Int = -1,
+    val epModule: String = "",
+    val epUsesFileLookup: Boolean = false,
+    val consecutiveFailures: Int = 0,
+    val updatedAtMs: Long = 0L
 )
