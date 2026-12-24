@@ -408,6 +408,21 @@ class EpgEngine(private val storage: AppStorage) {
         }
     }
 
+    fun hasRecentPastPrograms(serverOffsetMinutes: Int, channel: ChannelItem): Boolean {
+        val res = resolve(serverOffsetMinutes, channel)
+        if (res.programs.isEmpty()) return false
+        val checkNow = System.currentTimeMillis() - res.effectiveOffset(serverOffsetMinutes) * 60_000L
+        val cutoff = checkNow - 72L * 3_600_000L
+        var count = 0
+        for (p in res.programs) {
+            if (p.startUtcMs <= checkNow && p.endUtcMs >= cutoff && !ChannelNormalizer.isPlaceholderProgramTitle(p.title)) {
+                count++
+                if (count >= 4) return true
+            }
+        }
+        return false
+    }
+
     fun findMatchingProgramsForChannels(
         serverId: String,
         serverOffsetMinutes: Int,

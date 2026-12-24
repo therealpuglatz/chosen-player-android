@@ -24,9 +24,14 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.Locale
 
 enum class MainSection {
@@ -692,11 +697,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
 
                 viewModelScope.launch {
+                    // Load persisted 4-hour archive EPG index immediately from disk cache (<20ms)
+                    val diskArc = withContext(Dispatchers.IO) { storage.loadArchiveEpgCache(serverId) }
+                    if (diskArc.isNotEmpty() && providers[serverId] === provider) {
+                        for ((uKey, progs) in diskArc) {
+                            archiveCatchupCache[uKey] = progs
+                            val chId = uKey.substringAfter('|', "")
+                            if (chId.isNotEmpty() && progs.isNotEmpty() && !com.chosenplayer.tv.epg.ChannelNormalizer.isPlaceholderCatchupList(progs)) {
+                                epgEngine.mergeProviderPrograms(serverId, chId, progs)
+                            }
+                        }
+                    }
+
                     val bulk = runCatching { provider.fetchBulkProviderEpg() }.getOrDefault(emptyMap())
                     if (bulk.isNotEmpty() && providers[serverId] === provider) {
                         epgEngine.setBulkProviderPrograms(serverId, bulk)
                         _ui.value = _ui.value.copy(epgRevision = _ui.value.epgRevision + 1)
                         retriggerLiveEpgSearchIfActive()
+                    }
+
+                    // Quietly pre-index archive EPG in background 4s after connect so Archive search is instant!
+                    delay(4_000L)
+                    if (providers[serverId] === provider) {
+                        prewarmArchiveCatchupCache(targetServerId = serverId)
                     }
                 }
             } catch (t: Throwable) {
@@ -1370,33 +1393,77 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _ui.value = _ui.value.copy(archiveCategoryId = catId)
     }
 
-    fun prewarmArchiveCatchupCache() {
-        val srv = _ui.value.servers.firstOrNull { it.profile.id == _ui.value.activeServerId && it.connected }
-            ?: _ui.value.servers.firstOrNull { it.connected } ?: return
+    private fun persistArchiveCacheForServer(serverId: String) {
+        val prefix = "$serverId|"
+        val snap = HashMap<String, List<EpgProgram>>()
+        for ((k, v) in archiveCatchupCache) {
+            if (k.startsWith(prefix)) snap[k] = v
+        }
+        if (snap.isNotEmpty()) {
+            storage.saveArchiveEpgCache(serverId, snap)
+        }
+    }
+
+    private fun isSportsSearchQuery(tokens: List<String>): Boolean {
+        val sportsWords = setOf(
+            "nba", "nfl", "nhl", "mlb", "ufc", "mma", "f1", "wwe", "atp", "wta", "pga", "fifa", "uefa",
+            "sport", "sports", "football", "soccer", "basketball", "tennis", "boxing", "golf", "cricket",
+            "rugby", "racing", "premier", "champions", "euroleague", "warriors", "lakers", "celtics", "knicks",
+            "ספורט", "כדורגל", "כדורסל", "ליגה", "מכבי", "הפועל", "טניס", "אלופות"
+        )
+        return tokens.any { it in sportsWords }
+    }
+
+    fun prewarmArchiveCatchupCache(targetServerId: String? = null) {
+        val srv = if (targetServerId != null) {
+            _ui.value.servers.firstOrNull { it.profile.id == targetServerId && it.connected }
+        } else {
+            _ui.value.servers.firstOrNull { it.profile.id == _ui.value.activeServerId && it.connected }
+                ?: _ui.value.servers.firstOrNull { it.connected }
+        } ?: return
         val prov = providers[srv.profile.id] ?: return
         val hiddenChs = _ui.value.hiddenChannels
         val archiveChannels = srv.liveChannels.filter { it.hasArchive && it.uniqueKey !in hiddenChs }
-        if (archiveChannels.isEmpty() || archiveChannels.size > 150) return
-        val uncached = archiveChannels.filter { !archiveCatchupCache.containsKey(it.uniqueKey) }
+        if (archiveChannels.isEmpty() || archiveChannels.size > 160) return
+
+        // Prioritize sports & channels without XMLTV past EPG first during background prewarm
+        val uncached = archiveChannels
+            .filter { !archiveCatchupCache.containsKey(it.uniqueKey) }
+            .sortedBy { ch ->
+                val hasXml = epgEngine.hasRecentPastPrograms(srv.profile.epgOffsetMinutes, ch)
+                when {
+                    ch.isSports && !hasXml -> 0
+                    !hasXml -> 1
+                    ch.isSports -> 2
+                    else -> 3
+                }
+            }
         if (uncached.isEmpty()) return
 
         archivePrewarmJob?.cancel()
         archivePrewarmJob = viewModelScope.launch(Dispatchers.IO) {
-            val batchSize = if (prov.type == SourceType.XTREAM) 5 else 3
-            for (batch in uncached.chunked(batchSize)) {
-                // Pause background prewarm if an explicit search takes over
-                if (_ui.value.archiveSearchingEpg) break
-                batch.map { ch ->
+            val gate = Semaphore(if (prov.type == SourceType.XTREAM) 6 else 4)
+            var updatedAny = false
+            coroutineScope {
+                uncached.map { ch ->
                     async {
-                        if (!archiveCatchupCache.containsKey(ch.uniqueKey)) {
-                            val progs = runCatching { prov.fetchCatchupProgramsForIndex(ch) }.getOrDefault(emptyList())
+                        if (_ui.value.archiveSearchingEpg || archiveCatchupCache.containsKey(ch.uniqueKey)) return@async
+                        gate.withPermit {
+                            if (_ui.value.archiveSearchingEpg || archiveCatchupCache.containsKey(ch.uniqueKey)) return@withPermit
+                            val progs = withTimeoutOrNull(9_000L) {
+                                runCatching { prov.fetchCatchupProgramsForIndex(ch) }.getOrNull()
+                            } ?: emptyList()
                             archiveCatchupCache[ch.uniqueKey] = progs
+                            updatedAny = true
                             if (progs.isNotEmpty() && !com.chosenplayer.tv.epg.ChannelNormalizer.isPlaceholderCatchupList(progs)) {
                                 epgEngine.mergeProviderPrograms(ch.serverId, ch.id, progs)
                             }
                         }
                     }
                 }.awaitAll()
+            }
+            if (updatedAny) {
+                persistArchiveCacheForServer(srv.profile.id)
             }
         }
     }
@@ -1436,84 +1503,103 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
 
-        // Prioritize active category channels first when scanning server catchup schedules
         val catId = _ui.value.archiveCategoryId
-        val prioritized = if (catId != "*") {
-            val inCat = allArchive.filter { it.categoryId == catId || catId in it.categoryIds }
-            val rest = allArchive.filterNot { it.categoryId == catId || catId in it.categoryIds }
-            inCat + rest
-        } else allArchive
-
+        val sportsQuery = isSportsSearchQuery(tokens)
         archivePrewarmJob?.cancel()
         archiveEpgSearchJob?.cancel()
         _ui.value = _ui.value.copy(archiveSearchingEpg = true, archiveScanStatus = "")
         archiveEpgSearchJob = viewModelScope.launch {
             try {
-                if (!immediate) delay(220)
+                if (!immediate) delay(200)
                 val checkNow = System.currentTimeMillis() - srv.profile.epgOffsetMinutes * 60_000L
 
-                // Phase 1 (<20ms): Search already-cached server catchup schedules + XMLTV/Provider EPG (strict past/live + word boundaries)
-                val mergedHits = LinkedHashMap<String, EpgProgram>()
-                val instantHits = withContext(Dispatchers.Default) {
+                // Phase 1 (<20ms): Instant search across RAM/Disk archive cache + XMLTV/Provider EPG!
+                val mergedHits = ConcurrentHashMap<String, EpgProgram>()
+                val (instantHits, toScan) = withContext(Dispatchers.Default) {
                     val xmlHits = epgEngine.findMatchingProgramsForChannels(
                         serverId = srv.profile.id,
                         serverOffsetMinutes = srv.profile.epgOffsetMinutes,
-                        channels = prioritized,
+                        channels = allArchive,
                         tokens = tokens,
                         preferArchivePast = true
                     )
                     val out = LinkedHashMap<String, EpgProgram>(xmlHits)
-                    for (ch in prioritized) {
+                    for (ch in allArchive) {
                         val cached = archiveCatchupCache[ch.uniqueKey] ?: continue
                         val hit = com.chosenplayer.tv.epg.EpgEngine.pickBestArchiveProgram(cached, tokens, checkNow)
                         if (hit != null) out[ch.uniqueKey] = hit
                     }
-                    out
+
+                    // Smart Priority Order for uncached channels:
+                    // 0 = Sports channels first if sports query (hits SKY SPORTS+ HD in 2-3 seconds!)
+                    // 1 = Active category channels
+                    // 2 = Channels missing XMLTV past EPG (most likely to have server-only archive EPG)
+                    // 3 = Remaining uncached archive channels
+                    val uncachedOrdered = allArchive
+                        .filter { !archiveCatchupCache.containsKey(it.uniqueKey) }
+                        .sortedBy { ch ->
+                            val inCat = catId != "*" && (ch.categoryId == catId || catId in ch.categoryIds)
+                            val hasXml = epgEngine.hasRecentPastPrograms(srv.profile.epgOffsetMinutes, ch)
+                            when {
+                                sportsQuery && ch.isSports -> 0
+                                inCat && !hasXml -> 1
+                                inCat -> 2
+                                !hasXml -> 3
+                                else -> 4
+                            }
+                        }
+                        .take(160)
+                    out to uncachedOrdered
                 }
                 mergedHits.putAll(instantHits)
                 if (_ui.value.archiveSearchQuery.trim() != trimmed) return@launch
                 _ui.value = _ui.value.copy(archiveSearchEpgHits = LinkedHashMap(mergedHits))
 
-                // Phase 2: Live Server Catchup EPG scan for uncached archive channels (finds SKY SPORTS+ HD NBA Basketball etc.!)
+                // Phase 2: High-Speed Continuous Worker Pool (Semaphore 10/12 + 9s per-channel cap, zero lockstep stalls!)
                 val prov = providers[srv.profile.id]
-                val toScan = prioritized.filter { !archiveCatchupCache.containsKey(it.uniqueKey) }.take(150)
                 if (prov != null && toScan.isNotEmpty()) {
                     val lang = _ui.value.language
                     val scanLabel = com.chosenplayer.tv.i18n.Loc.t("Scanning archive EPG", lang)
-                    val batchSize = if (prov.type == SourceType.XTREAM) 6 else 4
-                    var scanned = 0
                     val total = toScan.size
-                    for (batch in toScan.chunked(batchSize)) {
-                        if (_ui.value.archiveSearchQuery.trim() != trimmed) return@launch
-                        _ui.value = _ui.value.copy(archiveScanStatus = "$scanLabel ($scanned/$total)...")
-                        val batchResults = withContext(Dispatchers.IO) {
-                            batch.map { ch ->
+                    val doneCount = AtomicInteger(0)
+                    val lastUiUpdateMs = java.util.concurrent.atomic.AtomicLong(0L)
+                    val gate = Semaphore(if (prov.type == SourceType.XTREAM) 12 else 8)
+
+                    _ui.value = _ui.value.copy(archiveScanStatus = "$scanLabel (0/$total)...")
+                    withContext(Dispatchers.IO) {
+                        coroutineScope {
+                            toScan.map { ch ->
                                 async {
-                                    val progs = runCatching { prov.fetchCatchupProgramsForIndex(ch) }.getOrDefault(emptyList())
-                                    archiveCatchupCache[ch.uniqueKey] = progs
-                                    if (progs.isNotEmpty() && !com.chosenplayer.tv.epg.ChannelNormalizer.isPlaceholderCatchupList(progs)) {
-                                        epgEngine.mergeProviderPrograms(ch.serverId, ch.id, progs)
+                                    gate.withPermit {
+                                        if (_ui.value.archiveSearchQuery.trim() != trimmed) return@withPermit
+                                        val progs = withTimeoutOrNull(9_000L) {
+                                            runCatching { prov.fetchCatchupProgramsForIndex(ch) }.getOrNull()
+                                        } ?: emptyList()
+                                        archiveCatchupCache[ch.uniqueKey] = progs
+                                        if (progs.isNotEmpty() && !com.chosenplayer.tv.epg.ChannelNormalizer.isPlaceholderCatchupList(progs)) {
+                                            epgEngine.mergeProviderPrograms(ch.serverId, ch.id, progs)
+                                        }
+                                        val hit = com.chosenplayer.tv.epg.EpgEngine.pickBestArchiveProgram(progs, tokens, checkNow)
+                                        val foundHit = hit != null
+                                        if (hit != null) {
+                                            mergedHits[ch.uniqueKey] = hit
+                                        }
+                                        val done = doneCount.incrementAndGet()
+                                        val nowMs = System.currentTimeMillis()
+                                        val shouldPushUi = foundHit || done == total || (nowMs - lastUiUpdateMs.get() >= 350L)
+                                        if (shouldPushUi && _ui.value.archiveSearchQuery.trim() == trimmed) {
+                                            lastUiUpdateMs.set(nowMs)
+                                            _ui.value = _ui.value.copy(
+                                                archiveSearchEpgHits = LinkedHashMap(mergedHits),
+                                                archiveScanStatus = "$scanLabel ($done/$total)..."
+                                            )
+                                        }
                                     }
-                                    val hit = com.chosenplayer.tv.epg.EpgEngine.pickBestArchiveProgram(progs, tokens, checkNow)
-                                    ch.uniqueKey to hit
                                 }
                             }.awaitAll()
                         }
-                        scanned += batch.size
-                        var foundNew = false
-                        for ((key, hit) in batchResults) {
-                            if (hit != null) {
-                                mergedHits[key] = hit
-                                foundNew = true
-                            }
-                        }
-                        if (_ui.value.archiveSearchQuery.trim() != trimmed) return@launch
-                        if (foundNew) {
-                            _ui.value = _ui.value.copy(
-                                archiveSearchEpgHits = LinkedHashMap(mergedHits),
-                                archiveScanStatus = "$scanLabel ($scanned/$total)..."
-                            )
-                        }
+                        // Persist full archive index to disk (4-hour TTL) so future searches are <20ms!
+                        persistArchiveCacheForServer(srv.profile.id)
                     }
                 }
 

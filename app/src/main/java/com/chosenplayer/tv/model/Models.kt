@@ -123,6 +123,7 @@ data class EpisodeItem(
     val containerExtension: String = "mp4"
 )
 
+@Serializable
 data class EpgProgram(
     val startUtcMs: Long,
     val endUtcMs: Long,

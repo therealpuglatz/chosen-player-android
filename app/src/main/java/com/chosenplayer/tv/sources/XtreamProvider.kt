@@ -140,6 +140,17 @@ class XtreamProvider(
             }
         }
 
+    private suspend fun getTextFastArchive(url: String): String = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", "VLC/3.0.20 LibVLC/3.0.20")
+            .build()
+        SharedHttp.archiveIndexClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
+            resp.body?.string() ?: ""
+        }
+    }
+
     private suspend fun getText(url: String): String = withContext(Dispatchers.IO) {
         val req = Request.Builder()
             .url(url)
@@ -660,15 +671,21 @@ class XtreamProvider(
     override suspend fun fetchChannelShortEpg(channel: ChannelItem): List<EpgProgram> =
         parseXtreamEpgAction("get_short_epg", "&stream_id=${channel.id}&limit=14")
 
+    override suspend fun fetchCatchupProgramsForIndex(channel: ChannelItem): List<EpgProgram> {
+        val all = parseXtreamEpgAction("get_simple_data_table", "&stream_id=${channel.id}", fastIndex = true)
+        val now = System.currentTimeMillis()
+        return all.filter { it.startUtcMs <= now }.sortedByDescending { it.startUtcMs }
+    }
+
     override suspend fun fetchCatchupPrograms(channel: ChannelItem): List<EpgProgram> {
-        val all = parseXtreamEpgAction("get_simple_data_table", "&stream_id=${channel.id}")
+        val all = parseXtreamEpgAction("get_simple_data_table", "&stream_id=${channel.id}", fastIndex = false)
         val now = System.currentTimeMillis()
         return all.filter { it.endUtcMs <= now }.sortedByDescending { it.startUtcMs }
     }
 
-    private suspend fun parseXtreamEpgAction(action: String, extra: String): List<EpgProgram> {
+    private suspend fun parseXtreamEpgAction(action: String, extra: String, fastIndex: Boolean = false): List<EpgProgram> {
         return try {
-            val raw = getText(apiUrl(action, extra))
+            val raw = if (fastIndex) getTextFastArchive(apiUrl(action, extra)) else getText(apiUrl(action, extra))
             val root = JSONObject(raw)
             val arr = root.optJSONArray("epg_listings") ?: return emptyList()
             val out = ArrayList<EpgProgram>(arr.length())

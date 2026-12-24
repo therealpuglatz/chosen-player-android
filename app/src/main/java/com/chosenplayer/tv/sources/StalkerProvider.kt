@@ -8,6 +8,9 @@ import java.io.InputStreamReader
 import com.chosenplayer.tv.epg.ChannelNormalizer
 import com.chosenplayer.tv.model.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.Request
 import org.json.JSONArray
@@ -243,6 +246,9 @@ class StalkerProvider(
 
     private suspend fun callJsFast(type: String, action: String, vararg params: Pair<String, String>): Any? =
         callJsWithClient(SharedHttp.noRedirectFastClient, type, action, *params)
+
+    private suspend fun callJsArchiveFast(type: String, action: String, vararg params: Pair<String, String>): Any? =
+        callJsWithClient(SharedHttp.noRedirectArchiveClient, type, action, *params)
 
     private suspend fun callJsWithClient(
         httpClient: okhttp3.OkHttpClient,
@@ -2219,34 +2225,63 @@ class StalkerProvider(
         }
     }
 
-    override suspend fun fetchCatchupProgramsForIndex(channel: ChannelItem): List<EpgProgram> {
-        val out = ArrayList<EpgProgram>()
+    private suspend fun fetchSingleDayCatchupFast(channelId: String, dateStr: String, maxPages: Int = 3): List<EpgProgram> {
+        val dayOut = ArrayList<EpgProgram>()
         val seen = HashSet<String>()
-        val dateFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
-        val cal = Calendar.getInstance()
-        val daysBack = ((channel.archiveHours / 24).coerceIn(1, 3))
-        for (d in 0..daysBack) {
-            val target = Calendar.getInstance().apply {
-                timeInMillis = cal.timeInMillis
-                add(Calendar.DAY_OF_YEAR, -d)
+        var fetchedCount = 0
+        for (page in 1..maxPages) {
+            val js = runCatching {
+                callJsArchiveFast("epg", "get_simple_data_table", "ch_id" to channelId, "date" to dateStr, "p" to page.toString())
+            }.getOrNull() ?: break
+            val rows = extractArray(js)
+            if (rows.isEmpty()) break
+            val parsed = parseStalkerEpgRows(rows)
+            var added = 0
+            for (p in parsed) {
+                val key = "${p.startUtcMs}|${p.providerProgramId.ifBlank { p.title }}"
+                if (seen.add(key)) { dayOut.add(p); added++ }
             }
-            val dateStr = dateFmt.format(target.time)
-            for (page in 1..4) {
-                val rows = runCatching {
-                    extractArray(callJs("epg", "get_simple_data_table", "ch_id" to channel.id, "date" to dateStr, "p" to page.toString()))
-                }.getOrDefault(emptyList())
-                if (rows.isEmpty()) break
-                val parsed = parseStalkerEpgRows(rows)
-                var added = 0
-                for (p in parsed) {
-                    val key = "${p.startUtcMs}|${p.providerProgramId.ifBlank { p.title }}"
-                    if (seen.add(key)) { out.add(p); added++ }
-                }
-                if (added == 0 || rows.size < 10) break
-            }
+            fetchedCount += rows.size
+            // Respect Stalker pagination metadata so we NEVER make an extra empty HTTP call!
+            val totalItems = (js as? JSONObject)?.optInt("total_items", 0) ?: 0
+            val maxPageItems = (js as? JSONObject)?.optInt("max_page_items", 0) ?: 0
+            if (added == 0) break
+            if (totalItems > 0 && fetchedCount >= totalItems) break
+            if (maxPageItems > 0 && rows.size < maxPageItems) break
+            if (maxPageItems <= 0 && rows.size < 10) break
         }
+        return dayOut
+    }
+
+    override suspend fun fetchCatchupProgramsForIndex(channel: ChannelItem): List<EpgProgram> = coroutineScope {
         val now = System.currentTimeMillis()
-        return out.filter { it.startUtcMs <= now }.sortedByDescending { it.startUtcMs }
+        val daysBack = ((channel.archiveHours / 24).coerceIn(1, 2))
+        val dates = (0..daysBack).map { d ->
+            val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+            val target = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -d) }
+            fmt.format(target.time)
+        }
+
+        // Probe Day 0 first: if portal returns empty or only TimeShift placeholders for this channel, skip Days 1..N immediately!
+        val day0 = fetchSingleDayCatchupFast(channel.id, dates[0], maxPages = 3)
+        if (day0.isEmpty() || com.chosenplayer.tv.epg.ChannelNormalizer.isPlaceholderCatchupList(day0)) {
+            return@coroutineScope emptyList()
+        }
+
+        // Fetch Days 1..daysBack IN PARALLEL (2-3 RTTs total instead of 12-16 sequential calls!)
+        val otherDays = if (dates.size > 1) {
+            dates.drop(1).map { ds ->
+                async { fetchSingleDayCatchupFast(channel.id, ds, maxPages = 3) }
+            }.awaitAll().flatten()
+        } else emptyList()
+
+        val seen = HashSet<String>()
+        val combined = ArrayList<EpgProgram>(day0.size + otherDays.size)
+        for (p in day0 + otherDays) {
+            val key = "${p.startUtcMs}|${p.providerProgramId.ifBlank { p.title }}"
+            if (seen.add(key)) combined.add(p)
+        }
+        combined.filter { it.startUtcMs <= now }.sortedByDescending { it.startUtcMs }
     }
 
     override suspend fun fetchCatchupPrograms(channel: ChannelItem): List<EpgProgram> {

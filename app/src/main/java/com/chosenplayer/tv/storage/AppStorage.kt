@@ -17,6 +17,12 @@ class AppStorage(private val context: Context) {
         encodeDefaults = true
     }
 
+    private val compactJson = Json {
+        ignoreUnknownKeys = true
+        prettyPrint = false
+        encodeDefaults = false
+    }
+
     val dataDir: File get() = context.filesDir
     val cacheDir: File get() = context.cacheDir
 
@@ -70,6 +76,32 @@ class AppStorage(private val context: Context) {
 
     fun loadServerRecipes(): Map<String, ServerRecipe> = readOrDefault("server-recipes.json", emptyMap())
     fun saveServerRecipes(map: Map<String, ServerRecipe>) = write("server-recipes.json", map)
+
+    fun loadArchiveEpgCache(serverId: String, maxAgeMs: Long = 4L * 3_600_000L): Map<String, List<EpgProgram>> {
+        val safeId = serverId.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+        val f = File(cacheDir, "archive-epg-$safeId.json")
+        if (!f.exists()) return emptyMap()
+        if (System.currentTimeMillis() - f.lastModified() > maxAgeMs) return emptyMap()
+        return try {
+            val txt = f.readText(Charsets.UTF_8)
+            if (txt.isBlank()) emptyMap() else compactJson.decodeFromString<Map<String, List<EpgProgram>>>(txt)
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    fun saveArchiveEpgCache(serverId: String, data: Map<String, List<EpgProgram>>) {
+        if (data.isEmpty()) return
+        try {
+            val safeId = serverId.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+            val f = File(cacheDir, "archive-epg-$safeId.json")
+            val tmp = File(cacheDir, "archive-epg-$safeId.json.tmp")
+            tmp.writeText(compactJson.encodeToString(data), Charsets.UTF_8)
+            if (f.exists()) f.delete()
+            tmp.renameTo(f)
+        } catch (_: Exception) {
+        }
+    }
 
     fun exportBackup(bundle: BackupBundle): File {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())

@@ -1,6 +1,7 @@
 package com.chosenplayer.tv.sources
 
 import com.chosenplayer.tv.model.*
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 
@@ -31,6 +32,24 @@ object SharedHttp {
         .connectTimeout(7, TimeUnit.SECONDS)
         .readTimeout(9, TimeUnit.SECONDS)
         .writeTimeout(8, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
+
+    // Dedicated high-concurrency client for fast Archive EPG indexing (OkHttp default maxRequestsPerHost=5 bottlenecks 90-channel scans!)
+    val archiveIndexClient: OkHttpClient = client.newBuilder()
+        .dispatcher(Dispatcher().apply {
+            maxRequests = 40
+            maxRequestsPerHost = 16
+        })
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(7, TimeUnit.SECONDS)
+        .writeTimeout(5, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .build()
+
+    val noRedirectArchiveClient: OkHttpClient = archiveIndexClient.newBuilder()
         .followRedirects(false)
         .followSslRedirects(false)
         .build()
