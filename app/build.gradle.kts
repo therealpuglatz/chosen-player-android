@@ -13,8 +13,8 @@ android {
         applicationId = "com.chosenplayer.tv"
         minSdk = 24
         targetSdk = 35
-        versionCode = 300
-        versionName = "2.10"
+        versionCode = 310
+        versionName = "2.11"
         vectorDrawables {
             useSupportLibrary = true
         }

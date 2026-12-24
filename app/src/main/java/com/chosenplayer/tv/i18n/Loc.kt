@@ -37,6 +37,8 @@ object Loc {
         "Back to Catalog" to "חזרה לקטלוג",
         "Added to Watchlist" to "נוסף לרשימת הצפייה",
         "Removed from Watchlist" to "הוסר מרשימת הצפייה",
+        "Scanning archive EPG" to "סורק לוח שידורים בארכיון",
+        "No matching archive channels or programs" to "לא נמצאו ערוצים או תוכניות תואמות בארכיון",
         "No archive channels on this server" to "אין ערוצים עם ארכיון בשרת זה",
         "Click OK to browse past programs · Long-press for options" to "לחץ OK לצפייה בתוכניות עבר · לחיצה ארוכה לאפשרויות",
         "Watch Live" to "שידור חי",

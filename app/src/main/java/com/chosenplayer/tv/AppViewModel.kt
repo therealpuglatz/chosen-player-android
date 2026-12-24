@@ -18,12 +18,15 @@ import com.chosenplayer.tv.updates.ApkUpdateService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import java.util.Locale
 
 enum class MainSection {
@@ -131,6 +134,7 @@ data class AppUiState(
     val archiveSearchQuery: String = "",
     val archiveSearchEpgHits: Map<String, EpgProgram> = emptyMap(),
     val archiveSearchingEpg: Boolean = false,
+    val archiveScanStatus: String = "",
     // Currently playing VOD / Series Episode tracking (for exact subtitle season/episode lookup!)
     val playingMediaKind: String = "",
     val playingVod: VodItem? = null,
@@ -216,6 +220,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val seriesPageCache = LinkedHashMap<String, Triple<List<SeriesItem>, Boolean, Int>>()
     private var liveEpgSearchJob: Job? = null
     private var archiveEpgSearchJob: Job? = null
+    private var archivePrewarmJob: Job? = null
+    private val archiveCatchupCache = ConcurrentHashMap<String, List<EpgProgram>>()
     private var liveCategoryLoadJob: Job? = null
     private var pendingStartupChannel: Pair<ChannelItem, Boolean>? = null
     private var activeLiveList: List<ChannelItem> = emptyList()
@@ -296,7 +302,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 delay(1000)
                 player.pollProgress()
                 tick++
-                if (tick % 8 == 0) {
+                if (tick % 5 == 0) {
                     saveActiveVodProgressIfNeeded()
                 }
                 if (tick % 10 == 0) {
@@ -400,6 +406,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         _ui.value = _ui.value.copy(section = sec)
         when (sec) {
+            MainSection.ARCHIVE -> prewarmArchiveCatchupCache()
             MainSection.LIVE_SPORTS -> refreshSportsGuide()
             MainSection.VOD -> if (_ui.value.vodItems.isEmpty()) loadVod(categoryId = _ui.value.vodCategoryId)
             MainSection.SERIES -> if (_ui.value.seriesItems.isEmpty()) loadSeries(categoryId = _ui.value.seriesCategoryId)
@@ -724,6 +731,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val savedCat = storage.loadSettings().lastCategoryByServer[serverId] ?: "*"
         liveEpgSearchJob?.cancel()
         archiveEpgSearchJob?.cancel()
+        archivePrewarmJob?.cancel()
         _ui.value = _ui.value.copy(
             activeServerId = serverId,
             selectedCategoryId = savedCat,
@@ -732,6 +740,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             archiveSearchQuery = "",
             archiveSearchEpgHits = emptyMap(),
             archiveSearchingEpg = false,
+            archiveScanStatus = "",
             liveSearchQuery = "",
             liveSearchEpgHits = emptyMap(),
             liveSearchingEpg = false,
@@ -1208,12 +1217,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             catchupPrograms = xmltvPast
         )
 
+        val cachedPast = archiveCatchupCache[channel.uniqueKey]
+        if (!cachedPast.isNullOrEmpty() && !com.chosenplayer.tv.epg.ChannelNormalizer.isPlaceholderCatchupList(cachedPast)) {
+            _ui.value = _ui.value.copy(catchupPrograms = cachedPast)
+        }
+
         val prov = providers[channel.serverId]
         if (prov != null) {
             viewModelScope.launch {
                 val provPast = runCatching { prov.fetchCatchupPrograms(channel) }.getOrDefault(emptyList())
                 val provIsPlaceholder = provPast.isEmpty() ||
                     com.chosenplayer.tv.epg.ChannelNormalizer.isPlaceholderCatchupList(provPast)
+                if (!provIsPlaceholder && provPast.isNotEmpty()) {
+                    archiveCatchupCache[channel.uniqueKey] = provPast
+                    epgEngine.mergeProviderPrograms(channel.serverId, channel.id, provPast)
+                }
                 val merged = when {
                     provIsPlaceholder && xmltvPast.isNotEmpty() -> {
                         // Replace TimeShift placeholders with real XMLTV programs while attaching the overlapping Stalker slot's providerProgramId/providerCmd!
@@ -1352,6 +1370,37 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _ui.value = _ui.value.copy(archiveCategoryId = catId)
     }
 
+    fun prewarmArchiveCatchupCache() {
+        val srv = _ui.value.servers.firstOrNull { it.profile.id == _ui.value.activeServerId && it.connected }
+            ?: _ui.value.servers.firstOrNull { it.connected } ?: return
+        val prov = providers[srv.profile.id] ?: return
+        val hiddenChs = _ui.value.hiddenChannels
+        val archiveChannels = srv.liveChannels.filter { it.hasArchive && it.uniqueKey !in hiddenChs }
+        if (archiveChannels.isEmpty() || archiveChannels.size > 150) return
+        val uncached = archiveChannels.filter { !archiveCatchupCache.containsKey(it.uniqueKey) }
+        if (uncached.isEmpty()) return
+
+        archivePrewarmJob?.cancel()
+        archivePrewarmJob = viewModelScope.launch(Dispatchers.IO) {
+            val batchSize = if (prov.type == SourceType.XTREAM) 5 else 3
+            for (batch in uncached.chunked(batchSize)) {
+                // Pause background prewarm if an explicit search takes over
+                if (_ui.value.archiveSearchingEpg) break
+                batch.map { ch ->
+                    async {
+                        if (!archiveCatchupCache.containsKey(ch.uniqueKey)) {
+                            val progs = runCatching { prov.fetchCatchupProgramsForIndex(ch) }.getOrDefault(emptyList())
+                            archiveCatchupCache[ch.uniqueKey] = progs
+                            if (progs.isNotEmpty() && !com.chosenplayer.tv.epg.ChannelNormalizer.isPlaceholderCatchupList(progs)) {
+                                epgEngine.mergeProviderPrograms(ch.serverId, ch.id, progs)
+                            }
+                        }
+                    }
+                }.awaitAll()
+            }
+        }
+    }
+
     fun setArchiveSearch(q: String) {
         val trimmed = q.trim()
         archiveEpgSearchJob?.cancel()
@@ -1359,7 +1408,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             _ui.value = _ui.value.copy(
                 archiveSearchQuery = q,
                 archiveSearchEpgHits = emptyMap(),
-                archiveSearchingEpg = false
+                archiveSearchingEpg = false,
+                archiveScanStatus = ""
             )
             return
         }
@@ -1371,53 +1421,118 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val srv = _ui.value.servers.firstOrNull { it.profile.id == _ui.value.activeServerId && it.connected }
             ?: _ui.value.servers.firstOrNull { it.connected }
         if (srv == null) {
-            _ui.value = _ui.value.copy(archiveSearchEpgHits = emptyMap(), archiveSearchingEpg = false)
+            _ui.value = _ui.value.copy(archiveSearchEpgHits = emptyMap(), archiveSearchingEpg = false, archiveScanStatus = "")
             return
-        }
-        if (epgEngine.loadedSourceCount == 0) {
-            syncEpg(force = false)
         }
         val tokens = trimmed.lowercase(Locale.ROOT).split(Regex("\\s+")).filter { it.isNotEmpty() }
         if (tokens.isEmpty()) {
-            _ui.value = _ui.value.copy(archiveSearchEpgHits = emptyMap(), archiveSearchingEpg = false)
+            _ui.value = _ui.value.copy(archiveSearchEpgHits = emptyMap(), archiveSearchingEpg = false, archiveScanStatus = "")
             return
         }
         val hiddenChs = _ui.value.hiddenChannels
-        val archiveChannels = srv.liveChannels.filter { it.hasArchive && it.uniqueKey !in hiddenChs }
-        if (archiveChannels.isEmpty()) {
-            _ui.value = _ui.value.copy(archiveSearchEpgHits = emptyMap(), archiveSearchingEpg = false)
+        val allArchive = srv.liveChannels.filter { it.hasArchive && it.uniqueKey !in hiddenChs }
+        if (allArchive.isEmpty()) {
+            _ui.value = _ui.value.copy(archiveSearchEpgHits = emptyMap(), archiveSearchingEpg = false, archiveScanStatus = "")
             return
         }
 
+        // Prioritize active category channels first when scanning server catchup schedules
+        val catId = _ui.value.archiveCategoryId
+        val prioritized = if (catId != "*") {
+            val inCat = allArchive.filter { it.categoryId == catId || catId in it.categoryIds }
+            val rest = allArchive.filterNot { it.categoryId == catId || catId in it.categoryIds }
+            inCat + rest
+        } else allArchive
+
+        archivePrewarmJob?.cancel()
         archiveEpgSearchJob?.cancel()
-        _ui.value = _ui.value.copy(archiveSearchingEpg = true)
+        _ui.value = _ui.value.copy(archiveSearchingEpg = true, archiveScanStatus = "")
         archiveEpgSearchJob = viewModelScope.launch {
             try {
-                if (!immediate) delay(180)
-                val epgHits = withContext(Dispatchers.Default) {
-                    epgEngine.findMatchingProgramsForChannels(
+                if (!immediate) delay(220)
+                val checkNow = System.currentTimeMillis() - srv.profile.epgOffsetMinutes * 60_000L
+
+                // Phase 1 (<20ms): Search already-cached server catchup schedules + XMLTV/Provider EPG (strict past/live + word boundaries)
+                val mergedHits = LinkedHashMap<String, EpgProgram>()
+                val instantHits = withContext(Dispatchers.Default) {
+                    val xmlHits = epgEngine.findMatchingProgramsForChannels(
                         serverId = srv.profile.id,
                         serverOffsetMinutes = srv.profile.epgOffsetMinutes,
-                        channels = archiveChannels,
+                        channels = prioritized,
                         tokens = tokens,
                         preferArchivePast = true
                     )
+                    val out = LinkedHashMap<String, EpgProgram>(xmlHits)
+                    for (ch in prioritized) {
+                        val cached = archiveCatchupCache[ch.uniqueKey] ?: continue
+                        val hit = com.chosenplayer.tv.epg.EpgEngine.pickBestArchiveProgram(cached, tokens, checkNow)
+                        if (hit != null) out[ch.uniqueKey] = hit
+                    }
+                    out
                 }
+                mergedHits.putAll(instantHits)
+                if (_ui.value.archiveSearchQuery.trim() != trimmed) return@launch
+                _ui.value = _ui.value.copy(archiveSearchEpgHits = LinkedHashMap(mergedHits))
+
+                // Phase 2: Live Server Catchup EPG scan for uncached archive channels (finds SKY SPORTS+ HD NBA Basketball etc.!)
+                val prov = providers[srv.profile.id]
+                val toScan = prioritized.filter { !archiveCatchupCache.containsKey(it.uniqueKey) }.take(150)
+                if (prov != null && toScan.isNotEmpty()) {
+                    val lang = _ui.value.language
+                    val scanLabel = com.chosenplayer.tv.i18n.Loc.t("Scanning archive EPG", lang)
+                    val batchSize = if (prov.type == SourceType.XTREAM) 6 else 4
+                    var scanned = 0
+                    val total = toScan.size
+                    for (batch in toScan.chunked(batchSize)) {
+                        if (_ui.value.archiveSearchQuery.trim() != trimmed) return@launch
+                        _ui.value = _ui.value.copy(archiveScanStatus = "$scanLabel ($scanned/$total)...")
+                        val batchResults = withContext(Dispatchers.IO) {
+                            batch.map { ch ->
+                                async {
+                                    val progs = runCatching { prov.fetchCatchupProgramsForIndex(ch) }.getOrDefault(emptyList())
+                                    archiveCatchupCache[ch.uniqueKey] = progs
+                                    if (progs.isNotEmpty() && !com.chosenplayer.tv.epg.ChannelNormalizer.isPlaceholderCatchupList(progs)) {
+                                        epgEngine.mergeProviderPrograms(ch.serverId, ch.id, progs)
+                                    }
+                                    val hit = com.chosenplayer.tv.epg.EpgEngine.pickBestArchiveProgram(progs, tokens, checkNow)
+                                    ch.uniqueKey to hit
+                                }
+                            }.awaitAll()
+                        }
+                        scanned += batch.size
+                        var foundNew = false
+                        for ((key, hit) in batchResults) {
+                            if (hit != null) {
+                                mergedHits[key] = hit
+                                foundNew = true
+                            }
+                        }
+                        if (_ui.value.archiveSearchQuery.trim() != trimmed) return@launch
+                        if (foundNew) {
+                            _ui.value = _ui.value.copy(
+                                archiveSearchEpgHits = LinkedHashMap(mergedHits),
+                                archiveScanStatus = "$scanLabel ($scanned/$total)..."
+                            )
+                        }
+                    }
+                }
+
                 if (_ui.value.archiveSearchQuery.trim() == trimmed) {
                     _ui.value = _ui.value.copy(
-                        archiveSearchEpgHits = epgHits,
-                        archiveSearchingEpg = false
+                        archiveSearchEpgHits = LinkedHashMap(mergedHits),
+                        archiveSearchingEpg = false,
+                        archiveScanStatus = ""
                     )
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Throwable) {
                 if (_ui.value.archiveSearchQuery.trim() == trimmed) {
-                    _ui.value = _ui.value.copy(archiveSearchingEpg = false)
+                    _ui.value = _ui.value.copy(archiveSearchingEpg = false, archiveScanStatus = "")
                 }
             } finally {
                 if (_ui.value.archiveSearchQuery.trim() == trimmed && _ui.value.archiveSearchingEpg) {
-                    _ui.value = _ui.value.copy(archiveSearchingEpg = false)
+                    _ui.value = _ui.value.copy(archiveSearchingEpg = false, archiveScanStatus = "")
                 }
             }
         }
@@ -1443,16 +1558,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (tokens.isEmpty()) return base
 
         val epgHits = state.archiveSearchEpgHits
-        val now = System.currentTimeMillis() - activeSrv.profile.epgOffsetMinutes * 60_000L
         val matched = ArrayList<Pair<Int, ChannelItem>>()
         for (ch in base) {
             val hay = "${ch.name} ${ch.categoryName}".lowercase(Locale.ROOT)
-            val nameMatch = tokens.all { hay.contains(it) }
+            val nameMatch = tokens.all { com.chosenplayer.tv.epg.EpgEngine.matchesToken(hay, it) }
             val epgProg = epgHits[ch.uniqueKey]
             if (!nameMatch && epgProg == null) continue
 
+            val titleMatch = epgProg != null && com.chosenplayer.tv.epg.EpgEngine.matchesProgram(epgProg, tokens) == 2
             val rank = when {
-                epgProg != null && (epgProg.isLiveAt(now) || epgProg.startUtcMs <= now) -> 0
+                titleMatch -> 0
                 nameMatch -> 1
                 else -> 2
             }
@@ -2276,9 +2391,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val pState = player.state.value
         if (pState.isLive) return
         val prog = player.progress.value
-        if (prog.durationMs < 60_000L || prog.positionMs < 10_000L) return
+        if (prog.positionMs < 10_000L) return
+        if (prog.durationMs in 1L..59_999L) return
 
-        val frac = prog.positionMs.toFloat() / prog.durationMs.toFloat()
+        val frac = if (prog.durationMs > 0L) prog.positionMs.toFloat() / prog.durationMs.toFloat() else 0f
         val nextMap = _ui.value.watchProgress.toMutableMap()
         val nextWatched = _ui.value.watchedEpisodes.toMutableSet()
 
@@ -2365,6 +2481,74 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     (it.seriesId == seriesId || it.mediaKey.startsWith("$serverId|ep|$seriesId|"))
             }
             .maxByOrNull { it.updatedAtMs }
+    }
+
+    fun getUnifiedVodWatchlist(query: String = ""): List<WatchlistEntry> {
+        val st = _ui.value
+        val byKey = LinkedHashMap<String, WatchlistEntry>()
+        // 1. All In-Progress / Continue Watching movies first (sorted by most recently watched)
+        val inProgress = st.watchProgress.values
+            .filter { it.mediaType == "vod" && it.positionMs >= 10_000L }
+            .sortedByDescending { it.updatedAtMs }
+        for (p in inProgress) {
+            val existingWl = st.watchlist.firstOrNull { it.mediaKey == p.mediaKey }
+            byKey[p.mediaKey] = existingWl ?: WatchlistEntry(
+                mediaKey = p.mediaKey,
+                serverId = p.serverId,
+                mediaType = "vod",
+                itemId = p.itemId,
+                title = p.title,
+                posterUrl = p.posterUrl,
+                categoryName = p.subtitle,
+                cmd = p.cmd,
+                streamUrl = p.streamUrl,
+                containerExtension = p.containerExtension
+            )
+        }
+        // 2. All manually bookmarked movies
+        for (w in st.watchlist) {
+            if (w.mediaType == "vod") byKey.putIfAbsent(w.mediaKey, w)
+        }
+        val q = query.trim().lowercase(Locale.ROOT)
+        val list = byKey.values.toList()
+        return if (q.isEmpty()) list else list.filter { it.title.lowercase(Locale.ROOT).contains(q) }
+    }
+
+    fun getUnifiedSeriesWatchlist(query: String = ""): List<WatchlistEntry> {
+        val st = _ui.value
+        val byKey = LinkedHashMap<String, WatchlistEntry>()
+        // 1. All In-Progress / Continue Watching series first (most recently watched episode per series)
+        val latestBySeries = st.watchProgress.values
+            .filter { it.mediaType == "episode" && it.positionMs >= 10_000L && it.seriesId.isNotBlank() }
+            .sortedByDescending { it.updatedAtMs }
+        for (p in latestBySeries) {
+            val sKey = "${p.serverId}|series|${p.seriesId}"
+            if (byKey.containsKey(sKey)) continue
+            val existingWl = st.watchlist.firstOrNull { it.mediaKey == sKey }
+            val cached = loadedSeriesCache[p.serverId]?.get(sKey)
+                ?: st.seriesItems.firstOrNull { it.uniqueKey == sKey }
+            byKey[sKey] = existingWl ?: WatchlistEntry(
+                mediaKey = sKey,
+                serverId = p.serverId,
+                mediaType = "series",
+                itemId = p.seriesId,
+                title = cached?.name ?: p.title,
+                posterUrl = (cached?.posterUrl ?: "").ifBlank { p.posterUrl },
+                year = cached?.year ?: "",
+                rating = cached?.rating ?: "",
+                originalName = cached?.originalName ?: "",
+                categoryId = cached?.categoryId ?: "",
+                categoryName = cached?.categoryName ?: "",
+                cmd = cached?.cmd ?: ""
+            )
+        }
+        // 2. All manually bookmarked series
+        for (w in st.watchlist) {
+            if (w.mediaType == "series") byKey.putIfAbsent(w.mediaKey, w)
+        }
+        val q = query.trim().lowercase(Locale.ROOT)
+        val list = byKey.values.toList()
+        return if (q.isEmpty()) list else list.filter { it.title.lowercase(Locale.ROOT).contains(q) }
     }
 
     fun toggleVodWatchlistMode() {

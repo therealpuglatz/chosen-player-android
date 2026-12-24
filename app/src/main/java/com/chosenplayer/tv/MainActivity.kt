@@ -64,6 +64,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
+        runCatching {
+            viewModel.player.pollProgress(force = true)
+            viewModel.saveActiveVodProgressIfNeeded()
+        }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N || !isInPictureInPictureMode) {
             viewModel.player.exoPlayer.pause()
         }

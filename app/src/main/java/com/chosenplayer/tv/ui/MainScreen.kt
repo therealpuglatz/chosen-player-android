@@ -2881,8 +2881,9 @@ private fun ArchiveWorkspace(vm: AppViewModel, state: AppUiState, recState: Acti
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "↺ ${channels.size} ${Loc.t("Archive Channels", lang)}",
-                color = TurqBright,
+                text = if (state.archiveScanStatus.isNotBlank()) "↺ ${channels.size} ${Loc.t("Archive Channels", lang)} · ${state.archiveScanStatus}"
+                else "↺ ${channels.size} ${Loc.t("Archive Channels", lang)}",
+                color = if (state.archiveScanStatus.isNotBlank()) RoyalGoldLight else TurqBright,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.ExtraBold
             )
@@ -2897,7 +2898,19 @@ private fun ArchiveWorkspace(vm: AppViewModel, state: AppUiState, recState: Acti
 
         if (channels.isEmpty()) {
             Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                Text(Loc.t("No archive channels on this server", lang), color = TextMuted, fontSize = 15.sp)
+                if (state.archiveSearchingEpg) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(color = RoyalGold, modifier = Modifier.size(20.dp), strokeWidth = 2.2.dp)
+                        Text(state.archiveScanStatus.ifBlank { Loc.t("Scanning archive EPG", lang) }, color = RoyalGoldLight, fontSize = 14.sp)
+                    }
+                } else {
+                    Text(
+                        text = if (state.archiveSearchQuery.isNotBlank()) Loc.t("No matching archive channels or programs", lang)
+                        else Loc.t("No archive channels on this server", lang),
+                        color = TextMuted,
+                        fontSize = 15.sp
+                    )
+                }
             }
         } else {
             val arcListState = rememberLazyListState()
@@ -3122,7 +3135,7 @@ private fun VodWorkspace(vm: AppViewModel, state: AppUiState) {
                     onClick = { vm.onVodSearchQueryChanged("") }
                 )
             }
-            val vodWlCount = remember(state.watchlist) { state.watchlist.count { it.mediaType == "vod" } }
+            val vodWlCount = remember(state.watchlist, state.watchProgress) { vm.getUnifiedVodWatchlist().size }
             TvActionButton(
                 text = if (vodWlCount > 0) "★ ${Loc.t("Watchlist", lang)} ($vodWlCount)" else "★ ${Loc.t("Watchlist", lang)}",
                 accentColor = if (state.vodWatchlistOnly) RoyalGold else NavySurface,
@@ -3220,10 +3233,8 @@ private fun VodWorkspace(vm: AppViewModel, state: AppUiState) {
         }
 
         val continueVod = remember(state.watchProgress) { vm.getContinueWatchingForType("vod") }
-        val vodWatchlist = remember(state.watchlist, state.vodSearchQuery) {
-            val base = state.watchlist.filter { it.mediaType == "vod" }
-            val q = state.vodSearchQuery.trim().lowercase(Locale.ROOT)
-            if (q.isEmpty()) base else base.filter { it.title.lowercase(Locale.ROOT).contains(q) }
+        val vodWatchlist = remember(state.watchlist, state.watchProgress, state.vodSearchQuery) {
+            vm.getUnifiedVodWatchlist(state.vodSearchQuery)
         }
         val vodWatchlistKeys = remember(state.watchlist) { state.watchlist.asSequence().filter { it.mediaType == "vod" }.map { it.mediaKey }.toSet() }
 
@@ -3639,7 +3650,7 @@ private fun SeriesWorkspace(vm: AppViewModel, state: AppUiState) {
                     onClick = { vm.onSeriesSearchQueryChanged("") }
                 )
             }
-            val serWlCount = remember(state.watchlist) { state.watchlist.count { it.mediaType == "series" } }
+            val serWlCount = remember(state.watchlist, state.watchProgress) { vm.getUnifiedSeriesWatchlist().size }
             TvActionButton(
                 text = if (serWlCount > 0) "★ ${Loc.t("Watchlist", lang)} ($serWlCount)" else "★ ${Loc.t("Watchlist", lang)}",
                 accentColor = if (state.seriesWatchlistOnly) RoyalGold else NavySurface,
@@ -3736,10 +3747,8 @@ private fun SeriesWorkspace(vm: AppViewModel, state: AppUiState) {
             }
         }
 
-        val seriesWatchlist = remember(state.watchlist, state.seriesSearchQuery) {
-            val base = state.watchlist.filter { it.mediaType == "series" }
-            val q = state.seriesSearchQuery.trim().lowercase(Locale.ROOT)
-            if (q.isEmpty()) base else base.filter { it.title.lowercase(Locale.ROOT).contains(q) }
+        val seriesWatchlist = remember(state.watchlist, state.watchProgress, state.seriesSearchQuery) {
+            vm.getUnifiedSeriesWatchlist(state.seriesSearchQuery)
         }
         val seriesWatchlistKeys = remember(state.watchlist) { state.watchlist.asSequence().filter { it.mediaType == "series" }.map { it.mediaKey }.toSet() }
 

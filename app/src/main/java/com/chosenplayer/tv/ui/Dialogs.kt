@@ -1181,8 +1181,7 @@ fun CatchupArchiveDialog(
         val tokens = filterQuery.trim().lowercase(Locale.ROOT).split(Regex("\\s+")).filter { it.isNotEmpty() }
         if (tokens.isEmpty()) programs
         else programs.filter { p ->
-            val hay = "${p.title} ${p.description}".lowercase(Locale.ROOT)
-            tokens.all { hay.contains(it) }
+            com.chosenplayer.tv.epg.EpgEngine.matchesProgram(p, tokens) > 0
         }
     }
 

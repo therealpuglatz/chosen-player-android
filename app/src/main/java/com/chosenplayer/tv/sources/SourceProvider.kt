@@ -81,5 +81,6 @@ interface SourceProvider {
     suspend fun fetchBulkProviderEpg(): Map<String, List<EpgProgram>> = emptyMap()
     suspend fun fetchChannelShortEpg(channel: ChannelItem): List<EpgProgram> = emptyList()
     suspend fun fetchCatchupPrograms(channel: ChannelItem): List<EpgProgram> = emptyList()
+    suspend fun fetchCatchupProgramsForIndex(channel: ChannelItem): List<EpgProgram> = fetchCatchupPrograms(channel)
     suspend fun resolveCatchupUrl(channel: ChannelItem, program: EpgProgram): Pair<String, Map<String, String>>? = null
 }

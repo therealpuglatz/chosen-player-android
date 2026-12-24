@@ -61,6 +61,25 @@ class EpgEngine(private val storage: AppStorage) {
         matchCache.remove("$serverId|$channelId")
     }
 
+    fun mergeProviderPrograms(serverId: String, channelId: String, programs: List<EpgProgram>) {
+        if (programs.isEmpty()) return
+        val map = providerEpg.getOrPut(serverId) { ConcurrentHashMap() }
+        val existing = map[channelId]
+        if (existing.isNullOrEmpty()) {
+            map[channelId] = programs.sortedBy { it.startUtcMs }
+        } else {
+            val byStart = LinkedHashMap<Long, EpgProgram>(existing.size + programs.size)
+            for (p in existing) byStart[p.startUtcMs] = p
+            for (p in programs) {
+                if (!ChannelNormalizer.isPlaceholderProgramTitle(p.title)) {
+                    byStart[p.startUtcMs] = p
+                }
+            }
+            map[channelId] = byStart.values.sortedBy { it.startUtcMs }
+        }
+        matchCache.remove("$serverId|$channelId")
+    }
+
     fun setBulkProviderPrograms(serverId: String, bulk: Map<String, List<EpgProgram>>) {
         if (bulk.isEmpty()) return
         val map = providerEpg.getOrPut(serverId) { ConcurrentHashMap() }
@@ -339,6 +358,56 @@ class EpgEngine(private val storage: AppStorage) {
     }
 
     // Ultra-fast O(N) EPG schedule search (< 25ms even on 20,000 channels — zero expensive Levenshtein scan!)
+    companion object {
+        fun matchesToken(textLow: String, tokenLow: String): Boolean {
+            if (tokenLow.isEmpty() || textLow.isEmpty()) return false
+            val isAsciiAlnum = tokenLow.all { (it in 'a'..'z') || (it in '0'..'9') }
+            if (!isAsciiAlnum) {
+                // Hebrew / Arabic / Cyrillic / punctuated terms: allow natural prefix/substring match
+                return textLow.contains(tokenLow)
+            }
+            val needTrailingBoundary = tokenLow.length <= 3
+            var idx = textLow.indexOf(tokenLow)
+            while (idx >= 0) {
+                val beforeOk = idx == 0 || !textLow[idx - 1].isLetterOrDigit()
+                val afterIdx = idx + tokenLow.length
+                val afterOk = !needTrailingBoundary || afterIdx >= textLow.length || !textLow[afterIdx].isLetterOrDigit()
+                if (beforeOk && afterOk) return true
+                idx = textLow.indexOf(tokenLow, idx + 1)
+            }
+            return false
+        }
+
+        fun matchesProgram(p: EpgProgram, tokens: List<String>): Int {
+            // Returns: 2 = title match, 1 = title+desc match, 0 = no match
+            if (tokens.isEmpty() || ChannelNormalizer.isPlaceholderProgramTitle(p.title)) return 0
+            val tLow = p.title.lowercase(Locale.ROOT)
+            if (tokens.all { matchesToken(tLow, it) }) return 2
+            val dLow = p.description.lowercase(Locale.ROOT)
+            if (dLow.isNotEmpty() && tokens.all { matchesToken(tLow, it) || matchesToken(dLow, it) }) return 1
+            return 0
+        }
+
+        fun pickBestArchiveProgram(progs: List<EpgProgram>, tokens: List<String>, checkNowMs: Long): EpgProgram? {
+            if (progs.isEmpty() || tokens.isEmpty()) return null
+            val cutoffMs = checkNowMs - 7L * 86_400_000L
+            var bestTitleHit: EpgProgram? = null
+            var bestDescHit: EpgProgram? = null
+            for (p in progs) {
+                // Strictly past or currently airing (NEVER future schedules in Archive search!)
+                if (p.startUtcMs > checkNowMs) continue
+                if (p.endUtcMs < cutoffMs) continue
+                val score = matchesProgram(p, tokens)
+                if (score == 2) {
+                    if (bestTitleHit == null || p.startUtcMs > bestTitleHit.startUtcMs) bestTitleHit = p
+                } else if (score == 1) {
+                    if (bestDescHit == null || p.startUtcMs > bestDescHit.startUtcMs) bestDescHit = p
+                }
+            }
+            return bestTitleHit ?: bestDescHit
+        }
+    }
+
     fun findMatchingProgramsForChannels(
         serverId: String,
         serverOffsetMinutes: Int,
@@ -349,48 +418,39 @@ class EpgEngine(private val storage: AppStorage) {
         if (tokens.isEmpty() || channels.isEmpty()) return emptyMap()
         val now = System.currentTimeMillis()
         val shiftMs = serverOffsetMinutes * 60_000L
-        val archivePastCutoffMs = now - shiftMs - 7L * 86_400_000L
 
         fun pickBestMatchingProgram(progs: List<EpgProgram>): EpgProgram? {
             val checkNow = now - shiftMs
-            var liveHit: EpgProgram? = null
-            var upcomingHit: EpgProgram? = null
-            var recentPastHit: EpgProgram? = null
+            if (preferArchivePast) {
+                return pickBestArchiveProgram(progs, tokens, checkNow)
+            }
+            var liveTitle: EpgProgram? = null
+            var liveDesc: EpgProgram? = null
+            var upcomingTitle: EpgProgram? = null
+            var upcomingDesc: EpgProgram? = null
+            var recentPast: EpgProgram? = null
 
             for (p in progs) {
-                if (ChannelNormalizer.isPlaceholderProgramTitle(p.title)) continue
-                val tLow = p.title.lowercase(Locale.ROOT)
-                val matchesTitle = tokens.all { tLow.contains(it) }
-                val matchesFull = matchesTitle || run {
-                    val dLow = p.description.lowercase(Locale.ROOT)
-                    tokens.all { tLow.contains(it) || dLow.contains(it) }
-                }
-                if (!matchesFull) continue
-
+                val score = matchesProgram(p, tokens)
+                if (score == 0) continue
                 when {
                     p.isLiveAt(checkNow) -> {
-                        liveHit = p
-                        if (!preferArchivePast) break
+                        if (score == 2) { liveTitle = p; break }
+                        else if (liveDesc == null) liveDesc = p
                     }
                     p.startUtcMs > checkNow -> {
-                        if (upcomingHit == null || p.startUtcMs < upcomingHit.startUtcMs) {
-                            upcomingHit = p
+                        if (score == 2) {
+                            if (upcomingTitle == null || p.startUtcMs < upcomingTitle.startUtcMs) upcomingTitle = p
+                        } else {
+                            if (upcomingDesc == null || p.startUtcMs < upcomingDesc.startUtcMs) upcomingDesc = p
                         }
                     }
                     else -> {
-                        if (!preferArchivePast || p.endUtcMs >= archivePastCutoffMs) {
-                            if (recentPastHit == null || p.endUtcMs > recentPastHit.endUtcMs) {
-                                recentPastHit = p
-                            }
-                        }
+                        if (recentPast == null || p.endUtcMs > recentPast.endUtcMs) recentPast = p
                     }
                 }
             }
-            return if (preferArchivePast) {
-                liveHit ?: recentPastHit ?: upcomingHit
-            } else {
-                liveHit ?: upcomingHit ?: recentPastHit
-            }
+            return liveTitle ?: liveDesc ?: upcomingTitle ?: upcomingDesc ?: recentPast
         }
 
         // Phase 1: Scan loaded XMLTV channels ONCE and build tiny O(1) lookup maps ONLY for matching entries

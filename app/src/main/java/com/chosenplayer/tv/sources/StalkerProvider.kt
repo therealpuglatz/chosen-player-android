@@ -2219,6 +2219,36 @@ class StalkerProvider(
         }
     }
 
+    override suspend fun fetchCatchupProgramsForIndex(channel: ChannelItem): List<EpgProgram> {
+        val out = ArrayList<EpgProgram>()
+        val seen = HashSet<String>()
+        val dateFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        val cal = Calendar.getInstance()
+        val daysBack = ((channel.archiveHours / 24).coerceIn(1, 3))
+        for (d in 0..daysBack) {
+            val target = Calendar.getInstance().apply {
+                timeInMillis = cal.timeInMillis
+                add(Calendar.DAY_OF_YEAR, -d)
+            }
+            val dateStr = dateFmt.format(target.time)
+            for (page in 1..4) {
+                val rows = runCatching {
+                    extractArray(callJs("epg", "get_simple_data_table", "ch_id" to channel.id, "date" to dateStr, "p" to page.toString()))
+                }.getOrDefault(emptyList())
+                if (rows.isEmpty()) break
+                val parsed = parseStalkerEpgRows(rows)
+                var added = 0
+                for (p in parsed) {
+                    val key = "${p.startUtcMs}|${p.providerProgramId.ifBlank { p.title }}"
+                    if (seen.add(key)) { out.add(p); added++ }
+                }
+                if (added == 0 || rows.size < 10) break
+            }
+        }
+        val now = System.currentTimeMillis()
+        return out.filter { it.startUtcMs <= now }.sortedByDescending { it.startUtcMs }
+    }
+
     override suspend fun fetchCatchupPrograms(channel: ChannelItem): List<EpgProgram> {
         val out = ArrayList<EpgProgram>()
         val seen = HashSet<String>()
